@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>agent chat addon の仕組み</title>
+<meta name="claude:search" content="Slidevアドオン slidev-addon-agent-chat の仕組みを図解した解説ページ。チャット欄に書いた一言がブラウザ、Vite dev server、ACPエージェント、slides.md を経て画面に反映されるまでを、ステップ送りの図と実際のコードで追える。ファイル構成、ACPのやりとりのシーケンス図、安全のための決めごとも載せた、深い紺地の技術解説。">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;500;700&family=Noto+Sans+JP:wght@300;400;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#0a2540;--deep:#061a2f;--panel:#0f3056;--ink:#ffffff;--dim:#a9bfd6;--sky:#8fd3ff;--pink:#ff5c8a;--line:rgba(143,211,255,.22)}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 "Hanken Grotesk","Noto Sans JP",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-weight:300;font-size:clamp(34px,5vw,52px);line-height:1.05;margin:0 0 14px;letter-spacing:-.01em}
+h2{font-weight:500;font-size:clamp(26px,3.2vw,36px);line-height:1.1;margin:0 0 10px}
+h3{font-size:18px;margin:0 0 6px;font-weight:700}
+p{margin:0 0 12px;max-width:70ch}
+.lead{font-size:18px;color:var(--dim);max-width:62ch}
+.lead b{color:var(--ink);font-weight:500}
+a{color:var(--sky)}
+code,pre{font-family:"JetBrains Mono",ui-monospace,monospace}
+code{font-size:.88em;color:var(--sky);overflow-wrap:anywhere}
+pre{overflow-x:auto;margin:0;background:var(--deep);border:1px solid var(--line);border-radius:10px;padding:14px 16px;font-size:13px;line-height:1.6;color:#dbe8f5}
+pre .c{color:#6f8aa6}pre .k{color:var(--pink)}pre .s{color:#b9f2c8}
+.nav{position:sticky;top:0;z-index:5;background:rgba(10,37,64,.92);backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+.nav .scroll{display:flex;gap:6px;white-space:nowrap;max-width:1240px;margin:0 auto;padding:8px max(5vw,16px)}
+.nav a{flex:none;text-decoration:none;color:var(--dim);font-size:14px;padding:8px 12px;border-radius:999px}
+.nav a:hover,.nav a:focus-visible{color:var(--ink);background:var(--panel)}
+.scroll{overflow-x:auto}
+
+/* hero diagram */
+.stage{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:28px;align-items:start;margin-top:24px}
+@media(max-width:900px){.stage{grid-template-columns:minmax(0,1fr)}}
+figure{margin:0}
+.dia{width:100%;height:auto;display:block;color:var(--ink)}
+.dia .box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}
+.dia .inner{fill:var(--deep);stroke:var(--line)}
+.dia text{fill:currentColor;font-family:"Hanken Grotesk","Noto Sans JP",sans-serif}
+.dia .t{font-size:15px;font-weight:700}
+.dia .s{font-size:12px;fill:var(--dim)}
+.dia .mono{font-family:"JetBrains Mono",monospace;font-size:11px}
+.dia .wire{stroke:var(--sky);stroke-opacity:.28;stroke-width:2;fill:none;marker-end:url(#ah)}
+.dia .wire.on{stroke:var(--pink);stroke-opacity:1;stroke-width:3;marker-end:url(#ah-on);stroke-dasharray:8 6;animation:flow .6s linear infinite}
+.dia .lbl{font-family:"JetBrains Mono",monospace;font-size:11px;fill:var(--dim)}
+.dia .lbl.on{fill:var(--pink);font-weight:600}
+.dia .node.on .box{stroke:var(--pink);stroke-width:2.5}
+.dia .doc{fill:#ffffff;stroke:none}
+.dia .node.on .doc{fill:#ffe3ec}
+.dia .doctext{fill:#0a2540;font-family:"JetBrains Mono",monospace;font-size:12px;font-weight:600}
+@keyframes flow{to{stroke-dashoffset:-14}}
+@media(prefers-reduced-motion:reduce){.dia .wire.on{animation:none}}
+
+.ctrl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0 0}
+button{font:inherit;cursor:pointer}
+.ctrl button{min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:15px}
+.ctrl button.main{background:var(--pink);border-color:var(--pink);color:#fff;font-weight:700}
+.ctrl button:focus-visible,.dots button:focus-visible,.nav a:focus-visible{outline:2px solid var(--sky);outline-offset:2px}
+.dots{display:flex;gap:6px;flex-wrap:wrap}
+.dots button{width:44px;height:44px;border-radius:50%;border:1px solid var(--line);background:transparent;color:var(--dim);font-size:15px;font-weight:700}
+.dots button[aria-current=true]{background:var(--sky);color:var(--bg);border-color:var(--sky)}
+.step{display:none}
+.step.on{display:block}
+.step .no{color:var(--pink);font-weight:700;font-size:14px;margin-bottom:4px}
+.step h3{font-size:22px;font-weight:500;line-height:1.25;margin-bottom:10px}
+.step p{color:#dbe8f5}
+.where{font-size:13px;color:var(--dim);margin:12px 0 6px}
+.where code{color:var(--sky)}
+
+/* files */
+.files{display:grid;gap:10px;margin-top:22px}
+.file{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr) minmax(0,10em);gap:16px;align-items:center;padding:14px 16px;background:var(--panel);border-radius:12px}
+@media(max-width:720px){.file{grid-template-columns:minmax(0,1fr)}}
+.file .nm{font-family:"JetBrains Mono",monospace;font-size:14px;color:var(--sky);font-weight:600}
+.file .where2{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;margin-top:4px;background:var(--deep);color:var(--dim)}
+.file .where2.b{color:var(--pink)}
+.file .role{color:#dbe8f5;font-size:15px}
+.bar{height:8px;border-radius:4px;background:var(--deep);overflow:hidden}
+.bar i{display:block;height:100%;background:var(--sky)}
+.loc{font-size:12px;color:var(--dim);margin-top:4px}
+
+/* words */
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:16px;margin-top:22px}
+.card{background:var(--panel);border-radius:14px;padding:20px}
+.card p{color:#dbe8f5;font-size:15px}
+.card .eg{font-size:13px;color:var(--dim)}
+
+/* sequence */
+.seqwrap{overflow-x:auto;margin-top:20px;background:var(--deep);border-radius:14px;padding:12px}
+.seq{min-width:640px;width:100%;height:auto;display:block;color:var(--ink)}
+.seq text{fill:currentColor;font-family:"Hanken Grotesk","Noto Sans JP",sans-serif}
+.seq .life{stroke:var(--line);stroke-width:2;stroke-dasharray:4 6}
+.seq .hd{fill:var(--panel);stroke:var(--line)}
+.seq .m{stroke:var(--sky);stroke-width:1.8;fill:none}
+.seq .m.n{stroke-dasharray:6 5}
+.seq .m.p{stroke:var(--pink);stroke-width:2.4}
+.seq .ml{font-family:"JetBrains Mono",monospace;font-size:12px}
+.seq .mp{font-family:"JetBrains Mono",monospace;font-size:12px;fill:var(--pink);font-weight:600}
+.seq .note{font-size:12px;fill:var(--dim)}
+.legend{display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--dim);margin-top:10px}
+.legend span::before{content:"";display:inline-block;width:28px;vertical-align:middle;margin-right:8px;border-top:2px solid var(--sky)}
+.legend .n::before{border-top-style:dashed}
+.legend .p::before{border-top-color:var(--pink);border-top-width:3px}
+
+/* safety */
+.rules{display:grid;gap:12px;margin-top:22px}
+.rule{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:20px;padding:18px 20px;border-radius:12px;background:var(--panel)}
+@media(max-width:720px){.rule{grid-template-columns:minmax(0,1fr);gap:6px}}
+.rule h3{font-size:17px}
+.rule p{color:#dbe8f5;font-size:15px;margin:0}
+.rule .why{color:var(--dim)}
+
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;margin-top:22px;align-items:start}
+@media(max-width:900px){.two{grid-template-columns:minmax(0,1fr)}}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:500;font-size:13px}
+.alt{background:var(--deep)}
+.foot{color:var(--dim);font-size:14px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--dim)}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band" id="top">
+  <div class="wrap">
+    <h1>slidev-addon-agent-chat の仕組み</h1>
+    <p class="lead">チャット欄に書いた一言は、<b>ブラウザ → dev server → エージェント</b>と順に受け渡されます。エージェントが <code>slides.md</code> を書き換えると、<b>Slidev がふだんから持っている自動再読み込み</b>で画面が変わります。アドオンが自分でやっているのは「受け渡し」だけです。</p>
+
+    <div class="stage">
+      <figure>
+        <svg class="dia" viewBox="0 0 900 430" role="img" aria-label="ブラウザ、Vite dev server、エージェントの3つが左右に並び、下に slides.md がある。メッセージはブラウザから dev server を経てエージェントへ行き、エージェントが slides.md を編集すると dev server が変更を検知してブラウザを再描画する。">
+          <defs>
+            <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8fd3ff" fill-opacity=".5"/></marker>
+            <marker id="ah-on" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#ff5c8a"/></marker>
+          </defs>
+
+          <!-- transports -->
+          <text class="s" x="292" y="26" text-anchor="middle">WebSocket</text>
+          <text class="s" x="292" y="42" text-anchor="middle">(Vite HMR)</text>
+          <text class="s" x="607" y="26" text-anchor="middle">標準入出力</text>
+          <text class="s" x="607" y="42" text-anchor="middle">(ACP / JSON-RPC)</text>
+
+          <!-- browser -->
+          <g class="node" id="n-browser">
+            <rect class="box" x="10" y="56" width="230" height="230" rx="12"/>
+            <circle cx="28" cy="74" r="4" fill="#ff5c8a"/><circle cx="42" cy="74" r="4" fill="#8fd3ff"/><circle cx="56" cy="74" r="4" fill="#ffffff" fill-opacity=".6"/>
+            <text class="t" x="125" y="79" text-anchor="middle">ブラウザ</text>
+            <rect x="24" y="94" width="120" height="78" rx="4" fill="#ffffff"/>
+            <text x="34" y="116" style="font-size:12px;font-weight:700;fill:#0a2540">2枚目</text>
+            <rect x="34" y="126" width="60" height="5" rx="2" fill="#0a2540" fill-opacity=".35"/>
+            <rect x="34" y="137" width="48" height="5" rx="2" fill="#0a2540" fill-opacity=".35"/>
+            <rect x="34" y="148" width="54" height="5" rx="2" fill="#0a2540" fill-opacity=".35"/>
+            <rect class="inner" x="120" y="132" width="108" height="100" rx="8"/>
+            <rect x="160" y="142" width="60" height="16" rx="6" fill="#8fd3ff" fill-opacity=".35"/>
+            <rect x="128" y="166" width="72" height="5" rx="2" fill="#ffffff" fill-opacity=".5"/>
+            <rect x="128" y="176" width="56" height="5" rx="2" fill="#ffffff" fill-opacity=".5"/>
+            <rect x="128" y="208" width="92" height="16" rx="5" fill="none" stroke="#8fd3ff" stroke-opacity=".6"/>
+            <text class="s" x="24" y="196">スライド</text>
+            <text class="s" x="134" y="250">チャット欄</text>
+            <text class="mono" x="125" y="274" text-anchor="middle" fill="#8fd3ff">global-top.vue</text>
+          </g>
+
+          <!-- server -->
+          <g class="node" id="n-server">
+            <rect class="box" x="335" y="56" width="230" height="230" rx="12"/>
+            <text class="t" x="450" y="82" text-anchor="middle">Vite dev server</text>
+            <text class="s" x="450" y="100" text-anchor="middle">slidev を起動すると動くもの</text>
+            <rect class="inner" x="352" y="114" width="196" height="100" rx="8"/>
+            <text x="450" y="140" text-anchor="middle" style="font-size:13px;font-weight:700">アドオンのプラグイン</text>
+            <text class="s" x="450" y="160" text-anchor="middle">受け渡し係</text>
+            <text class="s" x="450" y="178" text-anchor="middle">エージェントの起動・停止</text>
+            <text class="s" x="450" y="196" text-anchor="middle">会話ログの保管</text>
+            <text class="mono" x="450" y="274" text-anchor="middle" fill="#8fd3ff">node/plugin.ts</text>
+            <text class="s" x="450" y="240" text-anchor="middle">ファイル監視・HMR</text>
+            <text class="s" x="450" y="256" text-anchor="middle">(Slidev / Vite 標準)</text>
+          </g>
+
+          <!-- agent -->
+          <g class="node" id="n-agent">
+            <rect class="box" x="660" y="56" width="230" height="230" rx="12"/>
+            <text class="t" x="775" y="82" text-anchor="middle">エージェント</text>
+            <text class="s" x="775" y="100" text-anchor="middle">別プロセスとして起動</text>
+            <rect class="inner" x="678" y="114" width="194" height="56" rx="8"/>
+            <text class="mono" x="775" y="138" text-anchor="middle">claude-agent-acp</text>
+            <text class="mono" x="775" y="156" text-anchor="middle">codex-acp など</text>
+            <ellipse cx="775" cy="216" rx="80" ry="28" fill="#8fd3ff" fill-opacity=".14" stroke="#8fd3ff" stroke-opacity=".4"/>
+            <text x="775" y="212" text-anchor="middle" style="font-size:13px;font-weight:700">AIモデル</text>
+            <text class="s" x="775" y="230" text-anchor="middle">Claude / Codex など</text>
+            <text class="s" x="775" y="274" text-anchor="middle">各自がログイン済みのもの</text>
+          </g>
+
+          <!-- slides.md -->
+          <g class="node" id="n-doc">
+            <path class="doc" d="M395,330 h92 l22,22 v70 h-114 z"/>
+            <path d="M487,330 v22 h22" fill="none" stroke="#0a2540" stroke-opacity=".3"/>
+            <text class="doctext" x="452" y="384" text-anchor="middle">slides.md</text>
+          </g>
+
+          <!-- wires: browser <-> server -->
+          <path class="wire" id="w-prompt" d="M240,112 H333"/>
+          <text class="lbl" id="l-prompt" x="287" y="106" text-anchor="middle">送信</text>
+          <path class="wire" id="w-event" d="M335,150 H242"/>
+          <text class="lbl" id="l-event" x="287" y="144" text-anchor="middle">返答</text>
+          <path class="wire" id="w-perm-b" d="M240,188 H333" style="marker-start:url(#ah)"/>
+          <text class="lbl" id="l-perm-b" x="287" y="182" text-anchor="middle">許可</text>
+          <path class="wire" id="w-hmr" d="M335,226 H242"/>
+          <text class="lbl" id="l-hmr" x="287" y="220" text-anchor="middle">再描画</text>
+
+          <!-- wires: server <-> agent -->
+          <path class="wire" id="w-acp" d="M565,112 H658"/>
+          <text class="lbl" id="l-acp" x="612" y="106" text-anchor="middle">prompt</text>
+          <path class="wire" id="w-update" d="M660,150 H567"/>
+          <text class="lbl" id="l-update" x="612" y="144" text-anchor="middle">update</text>
+          <path class="wire" id="w-perm-a" d="M565,188 H658" style="marker-start:url(#ah)"/>
+          <text class="lbl" id="l-perm-a" x="612" y="182" text-anchor="middle">permission</text>
+          <path class="wire" id="w-spawn" d="M565,226 H658"/>
+          <text class="lbl" id="l-spawn" x="612" y="220" text-anchor="middle">起動</text>
+
+          <!-- edit + watch -->
+          <path class="wire" id="w-edit" d="M720,288 C700,350 600,376 512,376"/>
+          <text class="lbl" id="l-edit" x="660" y="372" text-anchor="middle">直接編集</text>
+          <path class="wire" id="w-watch" d="M420,328 V290"/>
+          <text class="lbl" id="l-watch" x="378" y="314" text-anchor="end">変更を検知</text>
+        </svg>
+        <div class="ctrl">
+          <button type="button" id="prev" aria-label="前のステップ">← 前</button>
+          <button type="button" id="next" class="main">次へ →</button>
+          <button type="button" id="play" aria-pressed="false">自動再生</button>
+        </div>
+        <div class="ctrl dots" id="dots" role="group" aria-label="ステップを選ぶ"></div>
+      </figure>
+
+      <div id="steps" aria-live="polite">
+        <div class="step" data-on="n-browser w-prompt l-prompt">
+          <div class="no">ステップ 1 / 8</div>
+          <h3>チャット欄で Enter を押すと、ブラウザが dev server に送る</h3>
+          <p>チャット欄は Slidev の「全スライドの上に重ねる部品」（<code>global-top.vue</code>）として表示されています。送るときに、<b>今どのスライドを見ているか</b>（番号・タイトル・ファイル名・開始行）も一緒に添えます。</p>
+          <p>通り道は、Slidev の開発サーバーがもともと画面の自動更新に使っている WebSocket です。新しいポートは開けていません。</p>
+          <div class="where"><code>global-top.vue</code> の送信部分</div>
+<pre><span class="k">function</span> send() {
+  <span class="k">const</span> text = input.value.trim()
+  <span class="k">if</span> (!text || busy.value || !hot) <span class="k">return</span>
+  hot.send(<span class="s">'agent-chat:prompt'</span>, { text, context: context() })
+  input.value = <span class="s">''</span>
+}
+<span class="c">// context() = { no: 2, title: '2枚目',
+//   filepath: '.../slides.md', start: 14 }</span></pre>
+        </div>
+
+        <div class="step" data-on="n-server w-spawn l-spawn n-agent">
+          <div class="no">ステップ 2 / 8</div>
+          <h3>dev server 側のプラグインが受け取り、初回だけエージェントを起動する</h3>
+          <p>プラグインは <code>slidev</code> を起動したときに一緒に読み込まれ、dev server の中で動きます。最初のメッセージが来た時点で、エージェント（例: <code>codex-acp</code>）を<b>別のプログラムとして起動</b>します。</p>
+          <p>エージェントの標準入力・標準出力をつないで、ACP で話せる状態にします。2通目以降は同じエージェントを使い回すので、会話の流れを覚えています。</p>
+          <div class="where"><code>node/plugin.ts</code> の起動部分</div>
+<pre><span class="k">const</span> child = spawn(command, spec.args ?? [], {
+  cwd: opts.userRoot,          <span class="c">// デッキのフォルダで動かす</span>
+  stdio: [<span class="s">'pipe'</span>, <span class="s">'pipe'</span>, <span class="s">'pipe'</span>],
+})
+<span class="k">const</span> conn = app.connect(acp.ndJsonStream(
+  Writable.toWeb(child.stdin),   <span class="c">// こちら → エージェント</span>
+  Readable.toWeb(child.stdout),  <span class="c">// エージェント → こちら</span>
+))</pre>
+        </div>
+
+        <div class="step" data-on="n-server n-agent w-acp l-acp">
+          <div class="no">ステップ 3 / 8</div>
+          <h3>ACP の <code>session/prompt</code> で、エージェントに依頼を渡す</h3>
+          <p>初回は <code>initialize</code>（あいさつ）と <code>session/new</code>（会話を始める）を先に送ります。そのあと、あなたの文章の頭に「今このスライドを見ている」という説明を足して送ります。</p>
+          <p>だから「このスライドのリスト」と書くだけで、エージェントはどのファイルの何行目あたりかが分かります。</p>
+          <div class="where">エージェントに実際に届く文章（例）</div>
+<pre><span class="c">[Context from Slidev] The user is presenting the
+Slidev deck .../slides.md and is chatting with you
+from the slide view.
+They are looking at slide 2 ("2枚目"), which starts
+around line 15 of .../slides.md. "This slide" means
+that one.
+Edit the Markdown or component files directly; ...</span>
+
+このスライドのリストの最後に「もも」を追加して</pre>
+        </div>
+
+        <div class="step" data-on="n-agent w-update l-update w-event l-event n-browser">
+          <div class="no">ステップ 4 / 8</div>
+          <h3>エージェントの途中経過が、少しずつ画面に流れてくる</h3>
+          <p>エージェントは考えながら <code>session/update</code> という<b>通知</b>を何度も送ってきます。中身は「返事の文章の断片」「ファイルを読む・編集するなどの道具を使った」「その道具が終わった」などです。</p>
+          <p>プラグインはそれをそのままチャット欄へ転送し、会話ログとして保管もします。ページを読み込み直しても会話が消えないのは、この保管があるからです。</p>
+          <div class="where"><code>node/plugin.ts</code> の通知の振り分け</div>
+<pre><span class="k">switch</span> (update.sessionUpdate) {
+  <span class="k">case</span> <span class="s">'agent_message_chunk'</span>: <span class="c">// 返事の文章</span>
+    emit({ type: <span class="s">'agent_text'</span>, text: update.content.text })
+  <span class="k">case</span> <span class="s">'tool_call'</span>:           <span class="c">// 道具を使い始めた</span>
+  <span class="k">case</span> <span class="s">'tool_call_update'</span>:    <span class="c">// 道具の状態が変わった</span>
+    emit({ type: <span class="s">'tool'</span>, id, title, status, paths })
+}</pre>
+        </div>
+
+        <div class="step" data-on="n-browser n-server n-agent w-perm-a l-perm-a w-perm-b l-perm-b">
+          <div class="no">ステップ 5 / 8</div>
+          <h3>許可が必要な操作なら、チャット欄にボタンが出る</h3>
+          <p>エージェントが「このコマンドを実行していい？」と思ったら、<code>session/request_permission</code> を送ってきます。プラグインはそれをチャット欄に<b>ボタンとして表示し、押されるまで返事を保留</b>します。</p>
+          <p>押されたボタンの答えをエージェントに返して、作業が再開します。10分間答えがなければ「取り消し」として返します。どの操作で許可を求めるかは、各エージェント自身のルールで決まります。</p>
+          <div class="where"><code>node/plugin.ts</code> の許可待ち</div>
+<pre>.onRequest(<span class="s">'session/request_permission'</span>, <span class="k">async</span> ({ params }) => {
+  <span class="k">const</span> optionId = <span class="k">await</span> askPermission(params) <span class="c">// ボタンが押されるまで待つ</span>
+  <span class="k">return</span> optionId == <span class="k">null</span>
+    ? { outcome: { outcome: <span class="s">'cancelled'</span> } }
+    : { outcome: { outcome: <span class="s">'selected'</span>, optionId } }
+})</pre>
+        </div>
+
+        <div class="step" data-on="n-agent n-doc w-edit l-edit">
+          <div class="no">ステップ 6 / 8</div>
+          <h3>エージェントが自分の道具で slides.md を書き換える</h3>
+          <p>ファイルの編集は、アドオンを通さず<b>エージェントが直接</b>行います。Claude Code や Codex をターミナルで使うときと同じ道具・同じ権限ルールです。</p>
+          <p>ACP には「エディタ側がファイル操作を代行する」仕組みもありますが、このアドオンはあえて使っていません。使うと、デッキの外のファイルを触らせないための仕組みを自前で作る必要が出るからです。</p>
+          <div class="where"><code>node/plugin.ts</code> の初期化で「代行しない」と伝える</div>
+<pre>clientCapabilities: {
+  fs: { readTextFile: <span class="k">false</span>, writeTextFile: <span class="k">false</span> },
+  terminal: <span class="k">false</span>,
+}</pre>
+        </div>
+
+        <div class="step" data-on="n-doc n-server n-browser w-watch l-watch w-hmr l-hmr">
+          <div class="no">ステップ 7 / 8</div>
+          <h3>Slidev が変更に気づいて、スライドを描き直す</h3>
+          <p>ここはアドオンのコードではありません。<code>slides.md</code> を手で保存したときと同じで、Vite がファイルの変更を検知し、HMR（ホットリロード）でブラウザのスライドを更新します。</p>
+          <p>エージェントには「dev server を再起動しないで」とだけ伝えてあります。反映は Slidev 任せです。</p>
+          <div class="where">アドオン側のコード</div>
+<pre><span class="c">// なし。Slidev / Vite の標準の動き。</span></pre>
+        </div>
+
+        <div class="step" data-on="n-agent n-server n-browser w-update l-update w-event l-event">
+          <div class="no">ステップ 8 / 8</div>
+          <h3>依頼が終わると、状態が「Ready」に戻る</h3>
+          <p>エージェントが作業を終えると、ステップ3の <code>session/prompt</code> にやっと返事が返ってきます。中身は終わった理由（<code>end_turn</code> = ふつうに完了、<code>cancelled</code> = Stop で止めた など）です。</p>
+          <p>プラグインは保留中の許可を片付け、チャット欄の表示を「Ready」に戻します。次の依頼は、同じ会話の続きとして送られます。</p>
+          <div class="where"><code>node/plugin.ts</code> の依頼の締めくくり</div>
+<pre><span class="k">const</span> res = <span class="k">await</span> conn.agent.request(<span class="s">'session/prompt'</span>, {
+  sessionId, prompt: [{ type: <span class="s">'text'</span>, text: withContext(text, ctx) }],
+})
+emit({ type: <span class="s">'stop'</span>, reason: res.stopReason }) <span class="c">// 'end_turn'</span></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<nav class="nav" aria-label="ページ内リンク">
+  <div class="scroll">
+    <a href="#top">全体の流れ</a>
+    <a href="#files">ファイル構成</a>
+    <a href="#words">3つの土台</a>
+    <a href="#acp">ACPのやりとり</a>
+    <a href="#safety">安全のための決めごと</a>
+    <a href="#config">設定</a>
+  </div>
+</nav>
+
+<section class="band alt" id="files">
+  <div class="wrap">
+    <h2>ファイルは5つ。動く場所は2か所に分かれる</h2>
+    <p>ブラウザで動くのは画面の部品だけで、エージェントとのやりとりはすべて dev server（あなたのPC上の Node.js）の中で行われます。バーの長さはコードの行数です。</p>
+    <div class="files" id="filelist"></div>
+    <p class="foot" style="margin-top:16px">ほかに、試すための <code>playground/</code>（お試し用デッキ <code>slides.md</code> と、必ず許可を求める偽エージェント <code>mock-agent.mjs</code>）と <code>README.md</code> があります。npm に公開されるのは上の5つと README・LICENSE だけです。</p>
+  </div>
+</section>
+
+<section class="band" id="words">
+  <div class="wrap">
+    <h2>このアドオンを支える3つの土台</h2>
+    <p>新しく作ったのは「つなぎ方」だけで、仕組みの大部分はもともとある3つの道具に乗っています。</p>
+    <div class="grid3">
+      <div class="card">
+        <h3>Slidev のアドオン機能</h3>
+        <p>決まった名前のファイルを置くと、Slidev が自動で読み込みます。<code>global-top.vue</code> は「全スライドの上に重ねて表示」、<code>setup/vite-plugins.ts</code> は「dev server に機能を追加」です。</p>
+        <p class="eg">デッキ側は先頭の設定に <code>addons: [agent-chat]</code> と書くだけ。</p>
+      </div>
+      <div class="card">
+        <h3>Vite の HMR WebSocket</h3>
+        <p>ファイルを保存すると画面がすぐ変わる、あの仕組みの通り道です。ブラウザと dev server がつながりっぱなしの線で、独自のメッセージ（<code>agent-chat:prompt</code> など）も流せます。</p>
+        <p class="eg">追加のサーバーやポートは不要。<code>slidev build</code> した成果物には存在しない。</p>
+      </div>
+      <div class="card">
+        <h3>ACP（Agent Client Protocol）</h3>
+        <p>エディタとAIエージェントの会話の決まりごとです。JSON の1行を1メッセージとして、標準入出力でやりとりします。Zed が始め、Claude Code・Codex・Gemini CLI などが対応しています。</p>
+        <p class="eg">決まりが共通なので、エージェントの差し替えは起動コマンドを変えるだけ。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band alt" id="acp">
+  <div class="wrap">
+    <h2>ACP のやりとりを時間順に並べると</h2>
+    <p>左がアドオンのプラグイン（ACP では「クライアント」）、右がエージェントです。実線は返事を待つ<b>要求</b>、点線は言いっぱなしの<b>通知</b>です。</p>
+    <div class="seqwrap">
+      <svg class="seq" viewBox="0 0 860 640" role="img" aria-label="プラグインとエージェントのACPのやりとり。初回だけ initialize と session/new を行い、その後 session/prompt を送ると、エージェントから session/update の通知が続き、途中で session/request_permission の要求が来て答え、最後に session/prompt の応答として stopReason が返る。">
+        <defs>
+          <marker id="sa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#8fd3ff"/></marker>
+          <marker id="sp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ff5c8a"/></marker>
+        </defs>
+        <rect class="hd" x="90" y="10" width="220" height="44" rx="10"/>
+        <text x="200" y="38" text-anchor="middle" style="font-weight:700">プラグイン（クライアント）</text>
+        <rect class="hd" x="550" y="10" width="220" height="44" rx="10"/>
+        <text x="660" y="38" text-anchor="middle" style="font-weight:700">エージェント</text>
+        <line class="life" x1="200" y1="54" x2="200" y2="630"/>
+        <line class="life" x1="660" y1="54" x2="660" y2="630"/>
+        <g id="seqmsgs"></g>
+      </svg>
+    </div>
+    <div class="legend"><span>要求と応答（返事を待つ）</span><span class="n">通知（返事なし）</span><span class="p">許可のやりとり</span></div>
+  </div>
+</section>
+
+<section class="band" id="safety">
+  <div class="wrap">
+    <h2>安全のための決めごと</h2>
+    <p>エージェントはあなたのPCでファイルを書き換えたりコマンドを実行したりできるので、「誰が・いつ・どこから」動かせるかを絞っています。</p>
+    <div class="rules" id="rules"></div>
+  </div>
+</section>
+
+<section class="band alt" id="config">
+  <div class="wrap">
+    <h2>エージェントの選び方</h2>
+    <p>デッキ先頭の設定で選びます。環境変数 <code>SLIDEV_CHAT_AGENT</code> を付けて起動すると、そちらが優先されます。</p>
+    <div class="two">
+<pre><span class="c">---</span>
+addons:
+  - agent-chat
+agentChat:
+  agent: claude        <span class="c"># claude / codex</span>
+  <span class="c"># agent: my-agent --acp   ← 独自コマンドも可</span>
+  allowRemote: <span class="k">false</span>
+  permissionTimeoutMs: 600000
+<span class="c">---</span></pre>
+      <div class="scroll">
+        <table class="stack">
+          <thead><tr><th>agent:</th><th>起動されるコマンド</th><th>入れるもの</th></tr></thead>
+          <tbody>
+            <tr><td><code>claude</code></td><td><code>claude-agent-acp</code></td><td><code>@agentclientprotocol/claude-agent-acp</code></td></tr>
+            <tr><td><code>codex</code></td><td><code>codex-acp</code></td><td><code>@agentclientprotocol/codex-acp</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <p class="foot" style="margin-top:18px">コマンドはデッキの <code>node_modules/.bin</code> から先に探し、なければ PATH から探します。エージェントへのログインは、各自がターミナルで済ませておきます。</p>
+  </div>
+</section>
+
+<script>
+{
+  const files = [
+    { nm: 'global-top.vue', where: 'ブラウザ', b: true, loc: 924, role: '右下のボタンとチャット欄。メッセージの送信、返答・道具・許可ボタンの表示、今のスライドの情報集め。行数の半分以上は見た目のCSS。' },
+    { nm: 'node/plugin.ts', where: 'dev server', loc: 360, role: '中心部。エージェントの起動と停止、ACPでの会話、許可待ちの保留、会話ログの保管、localhost以外では止める判定。' },
+    { nm: 'node/agents.ts', where: 'dev server', loc: 63, role: 'エージェントの一覧（claude / codex）と、設定から起動コマンドを決める処理。' },
+    { nm: 'node/protocol.ts', where: '両方', loc: 46, role: 'ブラウザとdev serverの間で流すメッセージの名前と形の取り決め。両側から読み込む。' },
+    { nm: 'setup/vite-plugins.ts', where: 'dev server', loc: 19, role: 'Slidevが自動で読む入口。slidev（開発）のときだけプラグインを有効にし、build / export では何もしない。' },
+  ];
+  const max = Math.max(...files.map(f => f.loc));
+  document.getElementById('filelist').innerHTML = files.map(f => `
+    <div class="file">
+      <div><div class="nm">${f.nm}</div><span class="where2${f.b ? ' b' : ''}">${f.where}で動く</span></div>
+      <div class="role">${f.role}</div>
+      <div><div class="bar"><i style="width:${(f.loc / max * 100).toFixed(1)}%"></i></div><div class="loc">${f.loc} 行</div></div>
+    </div>`).join('');
+
+  const rules = [
+    { h: '開発中だけ動く', p: '<code>slidev</code> で起動したときだけ有効です。<code>slidev build</code> や <code>export</code> ではエージェントを起動せず、PDFや公開用のページにチャット欄は出ません。', why: '本番のスライドに「AIを動かすボタン」が残らないように。' },
+    { h: '自分のPCからだけ', p: 'dev server がネットワークに公開されている（<code>--remote</code> など）と、チャット欄は自動で止まります。明示的に <code>allowRemote: true</code> にしたときだけ動きます。', why: '同じWi-Fiの誰かがページを開いて、あなたのPCでエージェントを動かせないように。' },
+    { h: 'ログイン情報に触らない', p: 'エージェントへのログインは各自がターミナルで行い、アドオンはそれを使うコマンドを起動するだけです。アダプタも同梱しません。', why: 'Anthropic などの規約は、第三者のツールが認証情報を集めたり中継したりすることを禁じているため。' },
+    { h: 'ファイル操作を代行しない', p: 'ACP の「エディタがファイル操作・ターミナルを代行する」機能は名乗らず、エージェント自身の道具と権限ルールに任せています。', why: '代行するとデッキ外のファイルを守る仕組みを自前で作る必要があり、穴になりやすいから。' },
+    { h: '返事はHTMLにしない', p: 'エージェントの返事は一度すべて文字として無害化してから、<code>コード</code>・<b>太字</b>・http(s) のリンクだけを表示し直します。', why: '返事に紛れ込んだHTMLやスクリプトが画面で動かないように。' },
+  ];
+  document.getElementById('rules').innerHTML = rules.map(r => `
+    <div class="rule"><div><h3>${r.h}</h3><p class="why">${r.why}</p></div><p>${r.p}</p></div>`).join('');
+
+  // sequence diagram
+  const L = 200, R = 660;
+  const msgs = [
+    { dir: 1, kind: 'r', t: 'initialize', note: '対応バージョンと「代行しない」を伝える', first: true },
+    { dir: -1, kind: 'r', t: '応答: agentInfo', first: true },
+    { dir: 1, kind: 'r', t: 'session/new { cwd }', note: 'デッキのフォルダで会話を始める', first: true },
+    { dir: -1, kind: 'r', t: '応答: sessionId', first: true },
+    { dir: 1, kind: 'r', t: 'session/prompt', note: 'スライド情報 + あなたの文章' },
+    { dir: -1, kind: 'n', t: 'session/update  agent_message_chunk', note: '返事の断片（何度も）' },
+    { dir: -1, kind: 'n', t: 'session/update  tool_call', note: '「slides.md を編集します」' },
+    { dir: -1, kind: 'p', t: 'session/request_permission', note: 'チャット欄にボタンを出して待つ' },
+    { dir: 1, kind: 'p', t: '応答: { optionId: "allow" }', note: 'ボタンで選んだ答え' },
+    { dir: -1, kind: 'n', t: 'session/update  tool_call_update', note: '編集が完了した' },
+    { dir: -1, kind: 'r', t: 'session/prompt の応答: end_turn', note: '依頼の終わり' },
+  ];
+  const y0 = 92, dy = 48;
+  let s = '';
+  msgs.forEach((m, i) => {
+    const y = y0 + i * dy;
+    const x1 = m.dir > 0 ? L : R, x2 = m.dir > 0 ? R - 4 : L + 4;
+    const cls = 'm' + (m.kind === 'n' ? ' n' : m.kind === 'p' ? ' p' : '');
+    s += `<line class="${cls}" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" marker-end="url(#${m.kind === 'p' ? 'sp' : 'sa'})"/>`;
+    s += `<text class="${m.kind === 'p' ? 'mp' : 'ml'}" x="430" y="${y - 8}" text-anchor="middle">${m.t}</text>`;
+    if (m.note) s += `<text class="note" x="${m.dir > 0 ? 680 : 180}" y="${y + 4}" text-anchor="${m.dir > 0 ? 'start' : 'end'}">${m.note}</text>`;
+  });
+  const fy1 = y0 - 26, fy2 = y0 + 3 * dy + 10;
+  s += `<path d="M30,${fy1} h-8 v${fy2 - fy1} h8" fill="none" stroke="#a9bfd6" stroke-opacity=".6"/>`;
+  s += `<text class="note" x="40" y="${(fy1 + fy2) / 2 + 4}">初回だけ</text>`;
+  const ly1 = y0 + 4 * dy - 26, ly2 = y0 + 10 * dy + 10;
+  s += `<path d="M30,${ly1} h-8 v${ly2 - ly1} h8" fill="none" stroke="#a9bfd6" stroke-opacity=".6"/>`;
+  s += `<text class="note" x="40" y="${(ly1 + ly2) / 2 + 4}">依頼ごと</text>`;
+  document.getElementById('seqmsgs').innerHTML = s;
+
+  // step-through
+  const steps = [...document.querySelectorAll('.step')];
+  const dots = document.getElementById('dots');
+  dots.innerHTML = steps.map((_, i) => `<button type="button" aria-label="ステップ ${i + 1}">${i + 1}</button>`).join('');
+  const dotBtns = [...dots.children];
+  const playBtn = document.getElementById('play');
+  let cur = 0, timer = null;
+
+  function show(i) {
+    cur = (i + steps.length) % steps.length;
+    steps.forEach((s, j) => s.classList.toggle('on', j === cur));
+    dotBtns.forEach((b, j) => b.setAttribute('aria-current', j === cur));
+    document.querySelectorAll('.dia .on').forEach(el => el.classList.remove('on'));
+    for (const id of steps[cur].dataset.on.split(' ')) document.getElementById(id)?.classList.add('on');
+  }
+  function stopPlay() { clearInterval(timer); timer = null; playBtn.setAttribute('aria-pressed', 'false'); playBtn.textContent = '自動再生'; }
+
+  document.getElementById('next').addEventListener('click', () => { stopPlay(); show(cur + 1); });
+  document.getElementById('prev').addEventListener('click', () => { stopPlay(); show(cur - 1); });
+  dotBtns.forEach((b, j) => b.addEventListener('click', () => { stopPlay(); show(j); }));
+  playBtn.addEventListener('click', () => {
+    if (timer) return stopPlay();
+    playBtn.setAttribute('aria-pressed', 'true'); playBtn.textContent = '停止';
+    timer = setInterval(() => show(cur + 1), 4500);
+  });
+  addEventListener('keydown', e => {
+    if (e.target.closest('input,textarea')) return;
+    if (e.key === 'ArrowRight') { stopPlay(); show(cur + 1); }
+    if (e.key === 'ArrowLeft') { stopPlay(); show(cur - 1); }
+  });
+  const h = location.hash.match(/^#step-(\d)$/);
+  show(h ? +h[1] - 1 : 0);
+}
+</script>
+</body>
+</html>
