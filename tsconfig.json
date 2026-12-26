@@ -12,6 +12,8 @@
       "node",
       "vite/client"
     ],
+    "allowJs": true,
+    "checkJs": true,
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
@@ -23,6 +25,9 @@
   "include": [
     "env.d.ts",
     "global-top.vue",
+    "vite.config.mjs",
+    "node/**/*.mjs",
+    "client/**/*",
     "node/**/*.ts",
     "setup/**/*.ts",
     "node_modules/@slidev/types/client.d.ts",

@@ -94,6 +94,13 @@ class: hero
 - ぶどう
 - もも
 - いちご
+- バナナ
+- さくらんぼ
+- メロン
+- すいか
+- なし
+- キウイ
+- パイナップル
 
 </div>
 
@@ -109,8 +116,24 @@ class: hero
 
 ---
 
-# Agenda
+# アジェンダ
 
-1. What is the Agent Client Protocol?
-2. Chatting with an agent inside Slidev
-3. Live demo: editing this deck
+1. Agent Client Protocol とは？
+2. Slidev の中でエージェントとチャットする
+3. ライブデモ：このスライドを編集する
+
+---
+
+# Agent Client Protocol とは？
+
+エディタなどの**クライアント**と、**AI コーディングエージェント**をつなぐオープンなプロトコル
+
+- **LSP のエージェント版**：一度対応すれば、どのクライアントでもどのエージェントでも使える
+- **JSON-RPC over stdio**：クライアントがエージェントをサブプロセスとして起動して通信する
+- **双方向**：エージェントはファイルの読み書きや権限の確認をクライアントに依頼できる
+- **ストリーミング**：思考・ツール呼び出し・差分を逐次クライアントに送る
+
+```mermaid
+flowchart LR
+  C[Client<br/>Slidev / Zed など] <-->|JSON-RPC<br/>stdio| A[Agent<br/>Claude Code / Gemini CLI など]
+```

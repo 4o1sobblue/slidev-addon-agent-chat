@@ -7,9 +7,9 @@ export interface AgentSpec {
   args?: string[]
   env?: Record<string, string>
   /** Shown when the command cannot be found. */
-  installHint?: string
+  install?: string
   /** Shown when the agent says it is not signed in. */
-  signInHint?: string
+  login?: string
 }
 
 /**
@@ -19,13 +19,13 @@ export interface AgentSpec {
 export const presets: Record<string, AgentSpec> = {
   claude: {
     command: 'claude-agent-acp',
-    installHint: 'npm i -D @agentclientprotocol/claude-agent-acp (and sign in with `claude` once)',
-    signInHint: 'Run `claude` in a terminal and sign in',
+    install: 'npm i -D @agentclientprotocol/claude-agent-acp',
+    login: 'claude',
   },
   codex: {
     command: 'codex-acp',
-    installHint: 'npm i -D @agentclientprotocol/codex-acp (and sign in with `codex login` once)',
-    signInHint: 'Run `codex login` in a terminal',
+    install: 'npm i -D @agentclientprotocol/codex-acp',
+    login: 'codex login',
   },
 }
 

@@ -1,12 +1,21 @@
 import type { ChildProcess } from 'node:child_process'
 import type { Plugin, ViteDevServer } from 'vite'
 import type { AgentConfig, AgentSpec } from './agents'
-import type { ChatEvent, ChatStatus, PromptContext, ShowIn, StatusMessage } from './protocol'
+import type { Diff } from './diff'
+import type { ErrorInfo } from './errors'
+import type { Snapshot } from './snapshot'
+import type { ChatEvent, ChatStatus, PickedElement, PromptContext, PromptMessage, ShowIn, SlideComment, StatusMessage } from './protocol'
 import { spawn } from 'node:child_process'
+import { readFile, writeFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import * as acp from '@agentclientprotocol/sdk'
 import { resolveAgent, resolveCommand } from './agents'
+import { fileChanges } from './diff'
+import { chatError } from './errors'
 import { addToLog, EVENTS, SHOW_IN } from './protocol'
+import { snapshotEdits, takeSnapshot } from './snapshot'
+import { revertEdits } from './undo'
 
 export interface AgentChatOptions {
   /** A preset name (claude, codex), a command line, or a full spec. */
@@ -35,6 +44,8 @@ interface Running {
   sessionId: string
 }
 
+type ToolDetails = Pick<acp.ToolCallUpdate, 'content' | 'rawInput' | 'kind'>
+
 /** How long an agent may take to start. Generous, since `npx` may download it first. */
 const START_TIMEOUT = 2 * 60_000
 /** How long the agent outlives a closed dev server, waiting for the next one. */
@@ -61,7 +72,14 @@ interface Chat {
   log: ChatEvent[]
   nextId: number
   pendingPermissions: Map<string, (answer: unknown) => void>
-  view: Pick<StatusMessage, 'disabledReason' | 'showIn'>
+  view: Pick<StatusMessage, 'disabledReason' | 'disabledInfo' | 'showIn'>
+  /** The agent's edits by tool call, to undo them. */
+  edits: Map<string, { diffs: Diff[], done: boolean, undone: boolean }>
+  undoing: boolean
+  /** The deck's files as they were before the tool that is running. */
+  files: Snapshot
+  /** What to tell the agent with the next message. */
+  notes: Map<string, string>
   /** The dev server the browser is connected to; null while Slidev restarts. */
   server: ViteDevServer | null
   graceTimer?: ReturnType<typeof setTimeout>
@@ -89,6 +107,10 @@ function sharedChat(entry: string): Chat {
       nextId: 1,
       pendingPermissions: new Map(),
       view: { disabledReason: null, showIn: 'both' },
+      edits: new Map(),
+      undoing: false,
+      files: new Map(),
+      notes: new Map(),
       server: null,
     }
     process.once('exit', () => created.child?.kill('SIGTERM'))
@@ -101,6 +123,10 @@ export function agentChatPlugin(opts: {
   userRoot: string
   entry: string
   options: AgentChatOptions
+  /** The Markdown of slide `no`, and the 0-based line of its file where that starts. */
+  slideContent: (no: number) => { line: number, text: string } | undefined
+  /** The Markdown files that the deck is made of. */
+  slideFiles: () => string[]
 }): Plugin {
   const spec: AgentSpec = resolveAgent(opts.options.agent)
   // Error messages name the command, which is what the user installed.
@@ -134,8 +160,8 @@ export function agentChatPlugin(opts: {
     chat.server?.ws.send(EVENTS.status, statusMessage())
   }
 
-  function fail(message: string) {
-    emit({ type: 'error', message })
+  function fail(err: unknown) {
+    emit({ type: 'error', message: errorMessage(err), info: errorInfo(err) })
   }
 
   async function start(): Promise<Running> {
@@ -153,12 +179,12 @@ export function agentChatPlugin(opts: {
     const { promise: aborted, reject: abort } = withReject()
     chat.abortStart = abort
     const timer = setTimeout(() => {
-      abort(new Error(`${name} did not answer within ${START_TIMEOUT / 1000} seconds. Check that the command is an ACP agent.`))
+      abort(chatError('timeout', name, String(START_TIMEOUT / 1000)))
     }, START_TIMEOUT)
 
     child.once('error', (err: NodeJS.ErrnoException) => {
       abort(err.code === 'ENOENT'
-        ? new Error(`Agent command "${spec.command}" was not found.${spec.installHint ? ` Install it: ${spec.installHint}` : ''}`)
+        ? chatError('notFound', spec.command, spec.install ?? '')
         : err)
     })
     // A write to an agent that just went away; its exit is reported below.
@@ -177,14 +203,14 @@ export function agentChatPlugin(opts: {
       if (chat.child === child)
         chat.child = null
       const tail = stderrTail.slice(-5).join('\n')
-      const message = `${name} exited (code ${code ?? signal}).${tail ? `\n${tail}` : ''}`
-      abort(new Error(message))
+      const exited = chatError('exited', name, String(code ?? signal), tail)
+      abort(exited)
       if (chat.running?.child === child) {
         chat.running = null
         chat.busy = false
         cancelAllPermissions()
         if (code !== 0 && signal !== 'SIGTERM')
-          fail(message)
+          fail(exited)
         setStatus('idle')
       }
     })
@@ -204,6 +230,7 @@ export function agentChatPlugin(opts: {
   }
 
   async function connect(child: ChildProcess): Promise<Running> {
+    toolDetails.clear()
     const app = acp.client({ name: 'slidev-addon-agent-chat' })
       .onNotification(acp.methods.client.session.update, ({ params }) => {
         handleUpdate(params.update)
@@ -226,7 +253,7 @@ export function agentChatPlugin(opts: {
         // No fs or terminal capabilities: agents use their own tools, inside
         // their own permission rules, instead of a file API we would have to jail.
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: 'slidev-addon-agent-chat', version: '0.1.0' },
+        clientInfo: { name: 'slidev-addon-agent-chat', version: '0.2.0' },
       })
       const session = await conn.agent.request(acp.methods.agent.session.new, {
         cwd: opts.userRoot,
@@ -236,11 +263,86 @@ export function agentChatPlugin(opts: {
     }
     catch (err) {
       // The caller adds the sign-in hint for auth errors; keep the code so it can tell.
-      throw Object.assign(new Error(`${name} did not start a session: ${errorMessage(err)}`), { code: errorCode(err) })
+      throw Object.assign(chatError('noSession', name, errorMessage(err)), { code: errorCode(err) })
     }
   }
 
+  // What the agent said about its unfinished tool calls. A permission request
+  // names the call, and often leaves the details to that earlier message.
+  const toolDetails = new Map<string, ToolDetails>()
+
+  function rememberTool(update: ToolDetails & { toolCallId: string, status?: string | null }) {
+    if (update.status === 'completed' || update.status === 'failed') {
+      toolDetails.delete(update.toolCallId)
+      return
+    }
+    const known = toolDetails.get(update.toolCallId)
+    toolDetails.set(update.toolCallId, {
+      content: update.content ?? known?.content,
+      rawInput: update.rawInput ?? known?.rawInput,
+      kind: update.kind ?? known?.kind,
+    })
+  }
+
+  function changesIn(details: ToolDetails | undefined) {
+    const diffs = details?.content?.filter(c => c.type === 'diff') ?? []
+    return diffs.length ? fileChanges(diffs.map(d => ({ ...d, path: shortenPaths(d.path) ?? d.path }))) : undefined
+  }
+
+  /** The changes to files and the command that a permission request is about. */
+  function permissionDetails(call: ToolDetails & { toolCallId: string, title?: string | null }) {
+    const known = toolDetails.get(call.toolCallId)
+    const input = (call.rawInput ?? known?.rawInput) as { command?: unknown } | null | undefined
+    const command = typeof input?.command === 'string' ? input.command : undefined
+    return {
+      changes: changesIn(call) ?? changesIn(known),
+      // Usually the title is the command already, but it may be cut short.
+      command: command && !call.title?.includes(command) ? shortenPaths(command) : undefined,
+    }
+  }
+
+  function rememberEdit({ toolCallId: id, status, content }: ToolDetails & { toolCallId: string, status?: string | null }) {
+    if (status === 'failed') {
+      chat.edits.delete(id)
+      return
+    }
+    const diffs = content?.filter(c => c.type === 'diff') ?? []
+    const known = chat.edits.get(id)
+    if (diffs.length)
+      chat.edits.set(id, { diffs, done: known?.done || status === 'completed', undone: false })
+    else if (known && status === 'completed')
+      known.done = true
+  }
+
+  /** What a finished tool changed in the deck without saying so. */
+  function unreportedEdit(id: string, kind: string | null | undefined, status: string | null | undefined): ToolDetails | undefined {
+    if (status !== 'completed' && status !== 'failed')
+      return undefined
+    const before = chat.files
+    chat.files = takeSnapshot(opts.userRoot, opts.slideFiles())
+    if (status === 'failed' || chat.edits.has(id) || ['read', 'search', 'fetch', 'think'].includes(kind ?? ''))
+      return undefined
+    const diffs = snapshotEdits(before, chat.files)
+    if (!diffs.length)
+      return undefined
+    chat.edits.set(id, { diffs, done: true, undone: false })
+    return { content: diffs.map(d => ({ type: 'diff', ...d })) }
+  }
+
+  /** Not for a new file, as undoing that would mean to delete it. */
+  function undoable(id: string) {
+    const edit = chat.edits.get(id)
+    return edit?.done ? edit.diffs.every(d => d.oldText != null) : undefined
+  }
+
   function handleUpdate(update: acp.SessionUpdate) {
+    let unreported: ToolDetails | undefined
+    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      const kind = update.kind ?? toolDetails.get(update.toolCallId)?.kind
+      rememberTool(update)
+      rememberEdit(update)
+      unreported = unreportedEdit(update.toolCallId, kind, update.status)
+    }
     switch (update.sessionUpdate) {
       case 'agent_message_chunk':
         if (update.content.type === 'text')
@@ -254,6 +356,8 @@ export function agentChatPlugin(opts: {
           kind: update.kind ?? 'other',
           status: update.status ?? 'pending',
           paths: update.locations?.map(l => l.path),
+          changes: changesIn(update) ?? changesIn(unreported),
+          undoable: undoable(update.toolCallId),
         })
         break
       case 'tool_call_update':
@@ -264,6 +368,8 @@ export function agentChatPlugin(opts: {
           kind: update.kind ?? undefined,
           status: update.status ?? undefined,
           paths: update.locations?.map(l => l.path),
+          changes: changesIn(update) ?? changesIn(unreported),
+          undoable: undoable(update.toolCallId),
         })
         break
       case 'plan':
@@ -277,7 +383,8 @@ export function agentChatPlugin(opts: {
     emit({
       type: 'permission',
       id,
-      title: shortenPaths(params.toolCall.title) ?? 'The agent wants to use a tool',
+      title: shortenPaths(params.toolCall.title) ,
+      ...permissionDetails(params.toolCall),
       options: params.options.map(o => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
     })
     return new Promise((resolve) => {
@@ -300,14 +407,14 @@ export function agentChatPlugin(opts: {
       finish(null)
   }
 
-  async function prompt(text: string, context: PromptContext | undefined) {
+  async function prompt(message: PromptMessage) {
     if (chat.view.disabledReason)
-      return fail(chat.view.disabledReason)
+      return fail(Object.assign(new Error(chat.view.disabledReason), { info: chat.view.disabledInfo }))
     if (chat.busy)
-      return fail('The agent is still working. Wait for it or press Stop.')
+      return fail(chatError('busy'))
     chat.busy = true
     const generation = chat.generation
-    emit({ type: 'user', text, slide: context?.no })
+    emit({ type: 'user', text: message.text, slide: message.context?.no, comments: message.comments })
     try {
       if (!chat.running) {
         const starting = chat.starting = start()
@@ -325,10 +432,11 @@ export function agentChatPlugin(opts: {
         }
       }
       setStatus('busy')
+      chat.files = takeSnapshot(opts.userRoot, opts.slideFiles())
       const { conn, sessionId } = chat.running
       const res = await conn.agent.request(acp.methods.agent.session.prompt, {
         sessionId,
-        prompt: [{ type: 'text', text: withContext(text, context) }],
+        prompt: [{ type: 'text', text: withContext(message) }],
       })
       if (generation === chat.generation)
         emit({ type: 'stop', reason: res.stopReason })
@@ -340,9 +448,7 @@ export function agentChatPlugin(opts: {
         emit({ type: 'stop', reason: 'cancelled' })
         return
       }
-      fail(isAuthError(err)
-        ? `${errorMessage(err)}\n${spec.signInHint ?? 'Sign in to the agent in a terminal'}, then send the message again.`
-        : errorMessage(err))
+      fail(isAuthError(err) ? chatError('signIn', errorMessage(err), spec.login ?? '') : err)
       // A failed sign-in leaves the agent unusable: start a fresh one next time.
       if (isAuthError(err))
         dropAgent()
@@ -356,20 +462,82 @@ export function agentChatPlugin(opts: {
     }
   }
 
-  function withContext(text: string, ctx: PromptContext | undefined) {
+  function withContext({ text, context, comments }: PromptMessage) {
     const lines = [
       `[Context from Slidev] The user is presenting the Slidev deck ${opts.entry} and is chatting with you from the slide view.`,
     ]
-    if (ctx) {
-      let where = `They are looking at slide ${ctx.no}`
-      if (ctx.title)
-        where += ` ("${ctx.title}")`
-      if (ctx.filepath)
-        where += `, which starts around line ${(ctx.start ?? 0) + 1} of ${ctx.filepath}`
-      lines.push(`${where}. "This slide" means that one.`)
-    }
+    if (context)
+      lines.push(`They are looking at ${describeSlide(context)}. "This slide" means that one.`)
+    lines.push(...chat.notes.values())
+    chat.notes.clear()
     lines.push('Edit the Markdown or component files directly; the dev server reloads the page by itself, so do not start or restart it. Keep replies short.')
-    return `${lines.join('\n')}\n\n${text}`
+    if (comments?.length) {
+      lines.push(
+        '',
+        `They clicked ${comments.length === 1 ? 'an element and commented on it' : `${comments.length} elements and commented on each`}. In a comment, "this" and "here" mean its element. Classes are those on the page, which may differ from the source. Lines may have moved since; then go by the text.`,
+        ...comments.map((c, i) => `${i + 1}. On ${describeSlide(c)}: ${describeElement(c)}.\n   Comment: ${c.text.replaceAll('\n', '\n   ')}`),
+      )
+    }
+    return text ? `${lines.join('\n')}\n\n${text}` : lines.join('\n')
+  }
+
+  function describeSlide({ no, title, filepath, start }: PromptContext) {
+    return `slide ${no}${title ? ` ("${title}")` : ''}${filepath ? `, which starts around line ${(start ?? 0) + 1} of ${filepath}` : ''}`
+  }
+
+  function describeElement({ no, filepath, element: el }: SlideComment) {
+    let what = el.kind ? `the ${el.kind}` : `<${el.tag}${el.classes ? ` class="${el.classes}"` : ''}>`
+    if (el.component)
+      what += ` drawn by the component ${el.component}${el.componentFile ? ` (${shortenPaths(el.componentFile)})` : ''}`
+    if (el.src)
+      what += `, src "${el.src}"`
+    if (el.text)
+      what += `, with the text "${el.text}"`
+    const content = opts.slideContent(no)
+    const lines = el.lines ?? (content && componentLines(el, content.text))
+    if (lines && content) {
+      const from = content.line + lines[0] + 1
+      const to = Math.max(from, content.line + lines[1])
+      what += `, written around ${from === to ? `line ${from}` : `lines ${from}-${to}`} of ${filepath ?? 'the deck'}`
+    }
+    return what
+  }
+
+  /**
+   * Takes an edit of the agent back, or makes it again. All files are worked out
+   * before the first is written, so it happens as a whole or not at all.
+   */
+  async function toggleEdit(id: string) {
+    const edit = chat.edits.get(id)
+    if (!edit?.done || chat.undoing)
+      return
+    if (chat.busy)
+      return fail(chatError('busy'))
+    chat.undoing = true
+    try {
+      const results = new Map<string, string>()
+      for (const path of new Set(edit.diffs.map(d => d.path))) {
+        const file = resolve(opts.userRoot, path)
+        const text = await readFile(file, 'utf8').catch(() => null)
+        const result = text == null ? null : revertEdits(text, edit.diffs.filter(d => d.path === path), edit.undone)
+        if (result == null)
+          return fail(chatError('undoChanged', shortenPaths(path) ?? path))
+        results.set(file, result)
+      }
+      for (const [file, text] of results)
+        await writeFile(file, text)
+      edit.undone = !edit.undone
+      // Tell the agent with the next message, or it would take its edit for granted.
+      if (!chat.notes.delete(id))
+        chat.notes.set(id, `Since your last reply, the user ${edit.undone ? 'undid' : 'made again'} your edit to ${[...results.keys()].map(shortenPaths).join(', ')}.`)
+      emit({ type: 'tool', id, undone: edit.undone })
+    }
+    catch (err) {
+      fail(err)
+    }
+    finally {
+      chat.undoing = false
+    }
   }
 
   async function stop() {
@@ -395,6 +563,8 @@ export function agentChatPlugin(opts: {
     dropAgent()
     chat.busy = false
     chat.log = []
+    chat.edits.clear()
+    chat.notes.clear()
     chat.server?.ws.send(EVENTS.sync, { events: chat.log })
     setStatus('idle')
   }
@@ -404,9 +574,12 @@ export function agentChatPlugin(opts: {
     apply: 'serve',
     configureServer(server) {
       let disabledReason: string | null = null
+      let disabledInfo: ErrorInfo | undefined
       const host = server.config.server.host
       if (!opts.options.allowRemote && !LOCAL_HOSTS.has(host)) {
-        disabledReason = `The agent panel is off because the dev server listens on "${host}". Set agentChat.allowRemote: true to allow it (anyone who can open the page could then run the agent).`
+        const disabled = chatError('disabled', String(host))
+        disabledReason = disabled.message
+        disabledInfo = disabled.info
         server.config.logger.warn(`[agent-chat] ${disabledReason}`)
       }
       if (showIn !== showInOption)
@@ -415,7 +588,7 @@ export function agentChatPlugin(opts: {
       // Take over the conversation, from the previous server if Slidev restarted.
       clearTimeout(chat.graceTimer)
       chat.server = server
-      chat.view = { disabledReason, showIn }
+      chat.view = { disabledReason, disabledInfo, showIn }
       const agent = JSON.stringify(spec)
       if (disabledReason || (chat.agent && chat.agent !== agent))
         reset()
@@ -425,9 +598,17 @@ export function agentChatPlugin(opts: {
         client.send(EVENTS.sync, { events: chat.log })
         client.send(EVENTS.status, statusMessage())
       })
-      server.ws.on(EVENTS.prompt, (data: { text: string, context?: PromptContext }) => {
-        if (typeof data?.text === 'string' && data.text.trim())
-          prompt(data.text.trim(), data.context)
+      server.ws.on(EVENTS.prompt, (data: PromptMessage) => {
+        const text = typeof data?.text === 'string' ? data.text.trim() : ''
+        const comments = Array.isArray(data?.comments)
+          ? data.comments.filter(c => typeof c?.text === 'string' && c.text.trim() && c.element)
+          : []
+        if (text || comments.length)
+          prompt({ text, context: data.context, comments: comments.length ? comments : undefined })
+      })
+      server.ws.on(EVENTS.undo, (data: { id?: unknown }) => {
+        if (typeof data?.id === 'string')
+          toggleEdit(data.id)
       })
       server.ws.on(EVENTS.permission, (data: { id?: unknown, optionId?: unknown }) => {
         if (typeof data?.id === 'string')
@@ -460,6 +641,26 @@ function errorMessage(err: unknown): string {
   if (err && typeof err === 'object' && 'message' in err)
     return String(err.message)
   return String(err)
+}
+
+function errorInfo(err: unknown): ErrorInfo | undefined {
+  return err && typeof err === 'object' && 'info' in err ? err.info as ErrorInfo : undefined
+}
+
+/**
+ * The line of a component used in the slide. Components carry no line of their own,
+ * so count them in the source, and give up if that finds another number of them
+ * than the page shows (because of `v-for`, `v-if` or examples in code blocks).
+ */
+export function componentLines({ component, nth }: PickedElement, source: string): [number, number] | undefined {
+  if (!component || !nth || !/^\w+$/.test(component))
+    return undefined
+  const kebab = component.replace(/\B([A-Z])/g, '-$1').toLowerCase()
+  const uses = [...source.matchAll(new RegExp(`<(?:${component}|${kebab})(?=[\\s/>])`, 'g'))]
+  if (uses.length !== nth[1] || !uses[nth[0]])
+    return undefined
+  const line = source.slice(0, uses[nth[0]].index).split('\n').length - 1
+  return [line, line + 1]
 }
 
 function errorCode(err: unknown): unknown {

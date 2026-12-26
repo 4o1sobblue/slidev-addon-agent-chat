@@ -1,6 +1,6 @@
 {
   "name": "slidev-addon-agent-chat",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Chat with your coding agent (Claude Code, Codex, …) from the Slidev screen, over the Agent Client Protocol.",
   "license": "MIT",
   "author": "aoi (https://github.com/4o1sobblue)",
@@ -26,6 +26,8 @@
   },
   "files": [
     "global-top.vue",
+    "vite.config.mjs",
+    "client",
     "setup",
     "node",
     "README.md",
@@ -34,7 +36,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "typecheck": "vue-tsc --noEmit"
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.15.0"
@@ -46,8 +49,10 @@
     "@slidev/cli": "^53.5.2",
     "@slidev/types": "^53.5.2",
     "@types/node": "^26.6.12",
+    "playwright-chromium": "^1.66.1",
     "typescript": "^6.0.3",
     "vite": "^8.4.5",
+    "vitest": "^5.1.2",
     "vue": "^3.5.48",
     "vue-tsc": "^3.4.4"
   }

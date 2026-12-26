@@ -16,8 +16,23 @@ export default function setup(options: ResolvedSlidevOptions) {
       userRoot: options.userRoot,
       entry: options.entry,
       options: config,
+      slideContent: no => slideContent(options.data, no),
+      slideFiles: () => Object.keys(options.data.markdownFiles),
     }),
   ]
+}
+
+// Slidev cuts the frontmatter and the blank lines off a slide's content, so look
+// up where the content starts in the slide's source. `data` is kept up to date by
+// Slidev as the files change.
+function slideContent(data: SlidevData, no: number) {
+  const source = data.slides[no - 1]?.source
+  if (!source)
+    return undefined
+  const { raw, contentRaw, frontmatterRaw } = source
+  const afterFrontmatter = frontmatterRaw ? raw.indexOf(frontmatterRaw) + frontmatterRaw.length : 0
+  const at = raw.indexOf(contentRaw, afterFrontmatter)
+  return at < 0 ? undefined : { line: source.start + raw.slice(0, at).split('\n').length - 1, text: contentRaw }
 }
 
 // Slidev puts the headmatter (parsed, as raw YAML, and merged into its config)

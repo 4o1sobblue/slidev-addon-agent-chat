@@ -4,28 +4,31 @@ English | [日本語](./README.ja.md)
 
 ![Asking Claude Code, from the Slidev screen, to add a takeaway under a slide's list](./docs/screenshot.jpg)
 
-Chat with your coding agent from the Slidev screen. Ask "make this slide's list two columns" while looking at the slide, and watch it change.
+Edit your slides by chatting with Claude Code or Codex, without leaving Slidev. Open a slide, type "make this slide's list two columns", and watch it change.
 
-The addon speaks the [Agent Client Protocol (ACP)](https://agentclientprotocol.com), so it works with any ACP agent: Claude Code, Codex, and others.
+Works with any agent that supports the [Agent Client Protocol (ACP)](https://agentclientprotocol.com).
 
-- Knows which slide you are on (number, title, file and line), so "this slide" just works
-- Streams replies, shows tool calls, and asks you before the agent does something that needs permission
-- Stop the agent mid-reply; the conversation survives page reloads
-- Runs only under `slidev` (dev). The agent is never started by `slidev build` or `slidev export`, and the panel never appears in their output
+## Features
 
-## Setup
+- Tells the agent which slide you are on (number, title, file and line), so "this slide" just works
+- Click any element on a slide to comment on it, and send several comments at once
+- See every change as a diff, and undo edits one by one
+- Approve or reject actions that need permission in the chat panel
+- Runs only in the dev server (`slidev`), so it never ends up in the output of `slidev build` or `slidev export`
 
-Works on macOS and Linux. Windows is not supported yet.
+## Installation
 
-1. Install the addon and an ACP agent in your deck:
+Supports macOS and Linux. Windows is not supported yet.
+
+1. Install the addon and an agent.
 
    ```bash
    npm i -D slidev-addon-agent-chat @agentclientprotocol/claude-agent-acp
    ```
 
-2. Sign in to the agent once in a terminal, the way you normally do (for Claude Code: run `claude`). The addon never asks for, stores or passes on credentials.
+2. Log in to the agent in a terminal. For Claude Code, run `claude`. Skip this if you are already logged in.
 
-3. Enable it in your headmatter:
+3. Add the settings to the headmatter of `slides.md`.
 
    ```yaml
    ---
@@ -36,23 +39,64 @@ Works on macOS and Linux. Windows is not supported yet.
    ---
    ```
 
-4. Run `slidev` and click the button in the bottom-right corner.
+4. Start `slidev` and click "Agent" in the bottom-right corner.
+
+## Usage
+
+### Chat
+
+| Action | What it does |
+| --- | --- |
+| Enter / Shift+Enter | Send / new line (pressing Enter to confirm IME input does not send) |
+| Stop | Interrupt the agent |
+| New | Start a new chat |
+| Esc / ✕ | Close the panel |
+| Drag the header | Move the panel (double-click to reset) |
+| Drag an edge | Resize the panel |
+| EN / JA | Switch the display language (defaults to the browser's language) |
+
+The conversation survives page reloads. Click outside the panel to use Slidev's shortcuts, such as the arrow keys.
+
+### Comment on an element
+
+Click "Comment", then select an element on the slide. Text, images, diagrams, code, HTML and components are supported. Elements of the layout or theme cannot be selected.
+
+- **Parent**: selects the element one level up
+- **Save for later** (Ctrl/⌘ + Enter): saves the comment so you can send it together with others, even ones on different slides
+
+Unsent comments are numbered on the slide. Click a number to edit the comment. They are lost when you close the tab.
+
+### Review and undo changes
+
+When the agent edits the deck's files, the chat shows a line such as "✓ Edited slides.md +3 −1". Click it to open the diff. "Undo" on the right reverts only that edit.
+
+An edit cannot be undone if:
+
+- the same lines have been changed again since
+- the edit created a new file
+
+### While presenting
+
+- In full screen, the buttons and the panel are hidden from the slide. Press A to show them
+- Outside full screen, press A to show or hide them
+- Presenter mode shows them even in full screen. To show them only there, set `showIn: presenter`
+- When the agent asks for permission, the panel opens only in the window you sent the message from
 
 ## Agents
 
-| `agent:` | Agent | Install |
+| `agent` | Agent | Install |
 | --- | --- | --- |
 | `claude` (default) | Claude Code | `npm i -D @agentclientprotocol/claude-agent-acp` |
 | `codex` | Codex | `npm i -D @agentclientprotocol/codex-acp` |
 
-Any other ACP agent works through its command line:
+For any other ACP agent, specify the command that starts it.
 
 ```yaml
 agentChat:
   agent: my-agent --acp
 ```
 
-or a full spec:
+You can also specify arguments and environment variables separately.
 
 ```yaml
 agentChat:
@@ -62,60 +106,73 @@ agentChat:
     env: { MY_AGENT_MODE: fast }
 ```
 
-The `SLIDEV_CHAT_AGENT` environment variable overrides the headmatter, for example `SLIDEV_CHAT_AGENT=codex npx slidev`.
+The `SLIDEV_CHAT_AGENT` environment variable takes precedence over the headmatter.
 
-Commands are looked up in `node_modules/.bin` (the deck's and its parents'), then on `PATH`.
+```bash
+SLIDEV_CHAT_AGENT=codex npx slidev
+```
 
-## Options
+Commands are looked up in `node_modules/.bin` of the deck and its parent directories, then on `PATH`.
+
+## Configuration
 
 ```yaml
 agentChat:
   agent: claude
-  allowRemote: false          # see Security
-  permissionTimeoutMs: 600000 # unanswered permission prompts are cancelled after this
-  showIn: both                # both / presenter / slides
+  allowRemote: false
+  permissionTimeoutMs: 600000
+  showIn: both
 ```
 
-`showIn: presenter` keeps the panel off the slide view, so it never shows on the projector. Restart `slidev` after changing `agentChat`.
+| Option | Default | Description |
+| --- | --- | --- |
+| `agent` | `claude` | The agent to use |
+| `allowRemote` | `false` | Keep the agent enabled while the server is exposed to the network (see [Security](#security)) |
+| `permissionTimeoutMs` | `600000` | How long to wait before cancelling an unanswered permission request, in milliseconds |
+| `showIn` | `both` | Where to show the addon: `both`, `presenter` (presenter mode only) or `slides` (slides only) |
 
-## Using the panel
-
-- Enter sends, Shift+Enter adds a line. Pressing Enter to confirm IME input (Japanese, Chinese, …) does not send
-- Esc or ✕ closes the panel. New starts a fresh conversation
-- Drag the header to move the panel, and its edges or corners to resize it. Double-click the header to put it back
-- The panel also appears in the presenter view, which the audience does not see (see `showIn`)
-- Click outside the panel and Slidev's shortcuts, such as the arrow keys, work as usual
+Restart `slidev` after changing any of these.
 
 ## Security
 
-- The agent runs on your machine, in your deck's folder, with your agent's own permission rules. Its permission prompts appear in the panel.
-- The browser and the dev server talk over Vite's HMR WebSocket; no extra port is opened.
-- When the dev server listens on the network (`slidev --remote`, `--bind 0.0.0.0`), the panel turns itself off, because anyone who can open the page could then drive the agent. Set `allowRemote: true` only if you trust everyone on that network.
-- Agent replies are escaped before they are shown; only basic Markdown (paragraphs, headings, lists, code, **bold**, http(s) links) is rendered.
+- The agent runs on your machine, in the deck's directory, with the permissions set in its own settings.
+- The addon never asks for or stores login credentials.
+- While the server is exposed to the network with `slidev --remote` or `--bind 0.0.0.0`, the agent is disabled, because anyone who can open the page could control it. Use `allowRemote: true` only on a network you trust.
+- The browser and the dev server communicate over Vite's HMR WebSocket. No extra port is opened.
+- Agent replies are escaped, and only basic Markdown is rendered.
 
 ## How it works
 
 ```
-Slidev page (global-top.vue)  ⇄  Vite HMR socket  ⇄  dev server plugin  ⇄  ACP over stdio  ⇄  agent
+Slidev page (global-top.vue) ⇄ Vite HMR WebSocket ⇄ dev server plugin ⇄ ACP (stdio) ⇄ agent
 ```
 
-The plugin starts the agent on your first message and keeps one ACP session for the life of the dev server ("New" starts a fresh one). It does not offer the agent file-system or terminal access through ACP; agents use their own tools. When the agent edits a slide file, Slidev's hot reload updates the page.
+The agent starts when you send the first message, and the same session is used until the dev server stops. "New" switches to a new session. When the agent edits a file, Slidev's hot reload updates the page.
 
 ## Development
 
 ```bash
 npm i
-npm run typecheck   # vue-tsc
+npm run typecheck
+npx playwright-chromium install chromium # first time only
+npm test
 
 cd playground
 npm i
-npm run dev                                       # uses the agent in slides.md
-SLIDEV_CHAT_AGENT="node mock-agent.mjs" npm run dev # a fake agent that always asks for permission
+npm run dev
+```
+
+The tests run on Slidev 53, and also on Slidev 52 if the dependencies of `playground` are installed.
+
+To try it without a real agent, use the mock agent.
+
+```bash
+SLIDEV_CHAT_AGENT="node mock-agent.mjs" npm run dev
 ```
 
 ## Notes
 
-This project is not affiliated with Anthropic, OpenAI or Zed. Product names are used only to say which agents it works with. Use of each agent is subject to its provider's terms, and usage counts against your own plan or API key.
+This is an unofficial project, not affiliated with Anthropic, OpenAI or Zed. Use of each agent is subject to its provider's terms, and usage counts against your own plan or API key.
 
 ## License
 

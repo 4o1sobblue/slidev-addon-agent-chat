@@ -5,6 +5,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+### Added
+
+- Open an edit in the chat to see what it changed, also when the agent did not ask first
+- Permission requests show the change to the file, or the full command, before you allow it
+- The slide view shows nothing of the addon in full screen, and the A key hides or shows it at any time
+- Comment on one element: press Comment, click text, an image, a diagram, a code block, HTML or a component on the slide, and say what to change. The agent gets the element and the lines it comes from
+- Save comments for later, on any slides, and send them together
+- Undo and redo the agent's edits one by one from the chat, leaving other changes alone
+- The panel speaks Japanese as well as English: it follows the browser's language, and a button in the panel switches it
+
+### Changed
+
+- A permission request opens the panel only in the window that asked the agent, not in others, which may be on the projector
+
 ### Fixed
 
 - The conversation and the running agent survive Slidev restarting its dev server, for example after a change to `theme` or `fonts`
