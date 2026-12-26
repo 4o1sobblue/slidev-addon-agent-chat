@@ -493,8 +493,15 @@ function renderInline(escaped: string) {
     .replace(/\0(\d+)\0/g, (_, i: string) => `<code>${code[Number(i)]}</code>`)
 }
 
+/** The start of a quoted line, `> `, once escaped. */
+const QUOTE = /^ ?&gt; ?/
+
 function renderMarkdown(text: string) {
-  const lines = escapeHtml(text.trim()).split('\n')
+  return renderLines(escapeHtml(text.trim()).split('\n'))
+}
+
+/** Takes lines that are escaped already. */
+function renderLines(lines: string[]): string {
   const out: string[] = []
   let para: string[] = []
   let list: { tag: 'ul' | 'ol', start: number, items: string[] } | null = null
@@ -518,6 +525,15 @@ function renderMarkdown(text: string) {
       while (++i < lines.length && !/^\s*```/.test(lines[i]))
         code.push(lines[i])
       out.push(`<pre><code>${code.join('\n')}</code></pre>`)
+      continue
+    }
+    if (QUOTE.test(line)) {
+      flushPara()
+      flushList()
+      const quote = [line]
+      while (i + 1 < lines.length && QUOTE.test(lines[i + 1]))
+        quote.push(lines[++i])
+      out.push(`<blockquote>${renderLines(quote.map(l => l.replace(QUOTE, '')))}</blockquote>`)
       continue
     }
     const heading = line.match(/^#{1,6}\s+(.*)$/)
@@ -929,11 +945,23 @@ html.dark .agent-chat {
 .agent-chat__msg--agent :deep(p),
 .agent-chat__msg--agent :deep(ul),
 .agent-chat__msg--agent :deep(ol),
-.agent-chat__msg--agent :deep(pre) {
+.agent-chat__msg--agent :deep(pre),
+.agent-chat__msg--agent :deep(blockquote) {
   margin: 0 0 6px;
 }
-.agent-chat__msg--agent > :deep(:last-child) {
+.agent-chat__msg--agent > :deep(:last-child),
+.agent-chat__msg--agent :deep(blockquote > :last-child) {
   margin-bottom: 0;
+}
+/* Set in full, since themes style blockquotes too. */
+.agent-chat__msg--agent :deep(blockquote) {
+  padding: 0 0 0 10px;
+  border: 0;
+  border-left: 3px solid var(--acp-border);
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
 }
 .agent-chat__msg--agent :deep(ul),
 .agent-chat__msg--agent :deep(ol) {

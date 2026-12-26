@@ -315,6 +315,21 @@ export function panelTests(name: string, base: string) {
       await expect.poll(() => buttons.count()).toBe(1)
     })
 
+    it('renders quotes in a reply, and never its HTML', async () => {
+      await agent()
+      await say('markdown test')
+      const quote = reply().locator('blockquote')
+      await quote.waitFor()
+      expect(await quote.count()).toBe(1)
+      expect(await quote.locator('strong').textContent()).toBe('quote')
+      expect(await quote.locator('li').textContent()).toBe('with a list')
+      const text = await quote.innerText()
+      expect(text).toContain('<img src=x onerror=alert(2)>')
+      expect(text).not.toMatch(/^>/m)
+      expect(await reply().locator('> p').last().textContent()).toContain('2 > 1')
+      expect(await reply().locator('img, script').count()).toBe(0)
+    })
+
     it('leaves Esc to the input method while composing', async () => {
       await agent()
       const press = (isComposing: boolean) => page.locator('.agent-chat__input textarea').evaluate((el, isComposing) =>

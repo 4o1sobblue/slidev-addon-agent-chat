@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - New works while the agent is busy, so an agent that ignores Stop no longer blocks the panel
 - An error that only mentions "auth" is no longer taken for a missing sign-in, which ended the session
 - Plan updates change the plan on screen instead of adding another copy
+- Quotes (`> `) in replies are shown as quotes
 - `**` and links inside inline code are shown as written, and numbered lists keep their numbers across blank lines and code blocks
 
 ## [0.1.0] - 2026-12-22

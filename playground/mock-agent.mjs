@@ -38,7 +38,7 @@ const app = acp.agent({ name: 'mock-agent' })
     const where = text.split('\n').find(l => l.startsWith('They are looking at')) ?? '(no slide context)'
     // The message "markdown test": reply with a sample of every format the panel renders.
     if (/^markdown test$/m.test(text)) {
-      for (const chunk of ['## Plan\n\nI will **change** two things:\n\n1. Split', ' the list into `two columns`\n\n2. Add a [link](https://sli.dev)\n\n```md\n**raw**\n```\n\n3. Keep `**stars**` and **bold with `code`**\n\n- one\n- two\n\n```md\n<div class="grid grid-cols-2">\n  <script>alert(1)</script>\n</div>\n```\n\nDone. <img src=x onerror=alert(1)>'])
+      for (const chunk of ['## Plan\n\nI will **change** two things:\n\n1. Split', ' the list into `two columns`\n\n2. Add a [link](https://sli.dev)\n\n```md\n**raw**\n```\n\n3. Keep `**stars**` and **bold with `code`**\n\n- one\n- two\n\n```md\n<div class="grid grid-cols-2">\n  <script>alert(1)</script>\n</div>\n```\n\n> A **quote**\n> <img src=x onerror=alert(2)>\n>\n> - with a list\n\nDone, as 2 > 1. <img src=x onerror=alert(1)>'])
         await say(chunk)
       return { stopReason: 'end_turn' }
     }
