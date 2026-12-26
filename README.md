@@ -59,6 +59,8 @@ The conversation survives page reloads. Click outside the panel to use Slidev's 
 
 ### Comment on an element
 
+![Selecting one list item on a slide and commenting "Make this shorter"](./docs/comment.jpg)
+
 Click "Comment", then select an element on the slide. Text, images, diagrams, code, HTML and components are supported. Elements of the layout or theme cannot be selected.
 
 - **Parent**: selects the element one level up
