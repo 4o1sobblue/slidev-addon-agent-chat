@@ -1,5 +1,8 @@
 # slidev-addon-agent-chat
 
+[![npm](https://img.shields.io/npm/v/slidev-addon-agent-chat)](https://www.npmjs.com/package/slidev-addon-agent-chat)
+[![license](https://img.shields.io/npm/l/slidev-addon-agent-chat)](./LICENSE)
+
 [English](./README.md) | 日本語
 
 ![Slidev の画面から Claude Code に、箇条書きの下へまとめの一文を追加するよう依頼した例](./docs/screenshot.ja.jpg)

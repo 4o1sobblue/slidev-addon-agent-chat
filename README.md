@@ -1,5 +1,8 @@
 # slidev-addon-agent-chat
 
+[![npm](https://img.shields.io/npm/v/slidev-addon-agent-chat)](https://www.npmjs.com/package/slidev-addon-agent-chat)
+[![license](https://img.shields.io/npm/l/slidev-addon-agent-chat)](./LICENSE)
+
 English | [日本語](./README.ja.md)
 
 ![Asking Claude Code, from the Slidev screen, to add a takeaway under a slide's list](./docs/screenshot.jpg)
