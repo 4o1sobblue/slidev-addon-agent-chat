@@ -5,6 +5,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- The conversation and the running agent survive Slidev restarting its dev server, for example after a change to `theme` or `fonts`
+- Stop works while the agent is starting, and an agent that does not answer within 2 minutes is given up on
+- An agent that was still starting is no longer left running after `slidev` exits
+- Esc while typing with an IME (Japanese, Chinese, …) no longer closes the panel
+- New works while the agent is busy, so an agent that ignores Stop no longer blocks the panel
+- An error that only mentions "auth" is no longer taken for a missing sign-in, which ended the session
+- Plan updates change the plan on screen instead of adding another copy
+- `**` and links inside inline code are shown as written, and numbered lists keep their numbers across blank lines and code blocks
+
 ## [0.1.0] - 2026-12-22
 
 First release.

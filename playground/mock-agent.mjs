@@ -29,10 +29,27 @@ const app = acp.agent({ name: 'mock-agent' })
     const where = text.split('\n').find(l => l.startsWith('They are looking at')) ?? '(no slide context)'
     // The message "markdown test": reply with a sample of every format the panel renders.
     if (/^markdown test$/m.test(text)) {
-      for (const chunk of ['## Plan\n\nI will **change** two things:\n\n1. Split', ' the list into `two columns`\n2. Add a [link](https://sli.dev)\n\n- one\n- two\n\n```md\n<div class="grid grid-cols-2">\n  <script>alert(1)</script>\n</div>\n```\n\nDone. <img src=x onerror=alert(1)>'])
+      for (const chunk of ['## Plan\n\nI will **change** two things:\n\n1. Split', ' the list into `two columns`\n\n2. Add a [link](https://sli.dev)\n\n```md\n**raw**\n```\n\n3. Keep `**stars**` and **bold with `code`**\n\n- one\n- two\n\n```md\n<div class="grid grid-cols-2">\n  <script>alert(1)</script>\n</div>\n```\n\nDone. <img src=x onerror=alert(1)>'])
         await say(chunk)
       return { stopReason: 'end_turn' }
     }
+    // "plan test": send a plan, then update it.
+    if (/^plan test$/m.test(text)) {
+      for (const status of ['pending', 'in_progress', 'completed']) {
+        await client.notify(acp.methods.client.session.update, {
+          sessionId,
+          update: { sessionUpdate: 'plan', entries: [{ content: 'Edit the list', priority: 'medium', status }] },
+        })
+        await say(`${status} `)
+      }
+      return { stopReason: 'end_turn' }
+    }
+    // "hang test": never answer, not even to Stop.
+    if (/^hang test$/m.test(text))
+      return new Promise(() => {})
+    // "auth test": fail with an error that mentions auth but is not about signing in.
+    if (/^auth test$/m.test(text))
+      throw new acp.RequestError(-32603, 'Could not read src/auth.ts (auth module)')
     await say(`Got it. ${where} `)
     const id = `t${++tool}`
     await client.notify(acp.methods.client.session.update, {

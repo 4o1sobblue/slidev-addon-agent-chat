@@ -44,3 +44,32 @@ export type ChatEvent =
   | { type: 'permission_resolved', id: string, optionId: string | null }
   | { type: 'stop', reason: string }
   | { type: 'error', message: string }
+
+/**
+ * Adds an event to the log, on the server and in the panel alike. Streamed text,
+ * tool updates and plan updates change the entry they belong to instead of adding one.
+ */
+export function addToLog(log: ChatEvent[], event: ChatEvent) {
+  const last = log.at(-1)
+  if (event.type === 'agent_text' && last?.type === 'agent_text') {
+    last.text += event.text
+    return
+  }
+  if (event.type === 'tool') {
+    const existing = log.find(e => e.type === 'tool' && e.id === event.id)
+    if (existing) {
+      Object.assign(existing, Object.fromEntries(Object.entries(event).filter(([, v]) => v != null)))
+      return
+    }
+  }
+  if (event.type === 'plan') {
+    // An agent sends its whole plan each time. A new turn gets a plan of its own.
+    const turn = log.findLastIndex(e => e.type === 'user')
+    const existing = log.find((e, i) => i > turn && e.type === 'plan')
+    if (existing) {
+      Object.assign(existing, event)
+      return
+    }
+  }
+  log.push(event)
+}

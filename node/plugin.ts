@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 import { Readable, Writable } from 'node:stream'
 import * as acp from '@agentclientprotocol/sdk'
 import { resolveAgent, resolveCommand } from './agents'
-import { EVENTS, SHOW_IN } from './protocol'
+import { addToLog, EVENTS, SHOW_IN } from './protocol'
 
 export interface AgentChatOptions {
   /** A preset name (claude, codex), a command line, or a full spec. */
@@ -35,6 +35,68 @@ interface Running {
   sessionId: string
 }
 
+/** How long an agent may take to start. Generous, since `npx` may download it first. */
+const START_TIMEOUT = 2 * 60_000
+/** How long the agent outlives a closed dev server, waiting for the next one. */
+const RESTART_GRACE = 30_000
+
+/**
+ * One conversation. Slidev replaces the dev server, and loads this module again,
+ * when the theme, fonts or other settings change, which the agent itself may do
+ * halfway through a reply. So the conversation lives outside the plugin.
+ */
+interface Chat {
+  /** The agent it talks to, to notice that the settings now name another one. */
+  agent: string
+  running: Running | null
+  starting: Promise<Running> | null
+  /** Gives up on the agent that is starting. */
+  abortStart: ((reason: Error) => void) | null
+  /** The agent process, from the moment it is spawned. */
+  child: ChildProcess | null
+  status: ChatStatus
+  busy: boolean
+  /** Goes up on reset, so that a turn from before it stays silent. */
+  generation: number
+  log: ChatEvent[]
+  nextId: number
+  pendingPermissions: Map<string, (answer: unknown) => void>
+  view: Pick<StatusMessage, 'disabledReason' | 'showIn'>
+  /** The dev server the browser is connected to; null while Slidev restarts. */
+  server: ViteDevServer | null
+  graceTimer?: ReturnType<typeof setTimeout>
+}
+
+/** Compared by message: a class would differ between two loads of this module. */
+const START_CANCELLED = 'Start cancelled'
+
+function sharedChat(entry: string): Chat {
+  const key = Symbol.for('slidev-addon-agent-chat')
+  const store = globalThis as { [key]?: Map<string, Chat> }
+  const chats = store[key] ??= new Map()
+  let chat = chats.get(entry)
+  if (!chat) {
+    const created: Chat = {
+      agent: '',
+      running: null,
+      starting: null,
+      abortStart: null,
+      child: null,
+      status: 'idle',
+      busy: false,
+      generation: 0,
+      log: [],
+      nextId: 1,
+      pendingPermissions: new Map(),
+      view: { disabledReason: null, showIn: 'both' },
+      server: null,
+    }
+    process.once('exit', () => created.child?.kill('SIGTERM'))
+    chats.set(entry, chat = created)
+  }
+  return chat
+}
+
 export function agentChatPlugin(opts: {
   userRoot: string
   entry: string
@@ -47,16 +109,7 @@ export function agentChatPlugin(opts: {
   const showInOption = opts.options.showIn ?? 'both'
   const showIn: ShowIn = SHOW_IN.includes(showInOption) ? showInOption : 'both'
 
-  let server: ViteDevServer
-  let running: Running | null = null
-  let starting: Promise<Running> | null = null
-  let status: ChatStatus = 'idle'
-  let busy = false
-  let log: ChatEvent[] = []
-  let disabledReason: string | null = null
-  let stderrTail: string[] = []
-  let nextId = 1
-  const pendingPermissions = new Map<string, (answer: unknown) => void>()
+  const chat = sharedChat(opts.entry)
 
   // Tool titles often hold absolute paths ("sed -n 1,20p /Users/…/deck/slides.md").
   // Show the ones inside the deck folder relative to it: shorter, and they keep
@@ -66,26 +119,19 @@ export function agentChatPlugin(opts: {
   }
 
   function emit(event: ChatEvent) {
-    // Merge streamed text and tool updates so a reload replays a short log.
-    const last = log.at(-1)
-    if (event.type === 'agent_text' && last?.type === 'agent_text')
-      last.text += event.text
-    else if (event.type === 'tool' && log.some(e => e.type === 'tool' && e.id === event.id))
-      Object.assign(log.find(e => e.type === 'tool' && e.id === event.id)!, stripNullish(event))
-    else
-      log.push(structuredClone(event))
-    if (log.length > MAX_LOG)
-      log = log.slice(-MAX_LOG)
-    server.ws.send(EVENTS.event, event)
+    addToLog(chat.log, structuredClone(event))
+    if (chat.log.length > MAX_LOG)
+      chat.log = chat.log.slice(-MAX_LOG)
+    chat.server?.ws.send(EVENTS.event, event)
   }
 
-  function statusMessage(current: ChatStatus = status): StatusMessage {
-    return { status: current, disabledReason, showIn }
+  function statusMessage(current: ChatStatus = chat.status): StatusMessage {
+    return { status: current, ...chat.view }
   }
 
   function setStatus(next: ChatStatus) {
-    status = next
-    server.ws.send(EVENTS.status, statusMessage())
+    chat.status = next
+    chat.server?.ws.send(EVENTS.status, statusMessage())
   }
 
   function fail(message: string) {
@@ -95,21 +141,28 @@ export function agentChatPlugin(opts: {
   async function start(): Promise<Running> {
     const command = resolveCommand(spec.command, opts.userRoot)
     setStatus('starting')
-    stderrTail = []
+    const stderrTail: string[] = []
     const child = spawn(command, spec.args ?? [], {
       cwd: opts.userRoot,
       env: { ...process.env, ...spec.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
+    chat.child = child
 
-    const spawned = new Promise<void>((resolve, reject) => {
-      child.once('spawn', resolve)
-      child.once('error', (err: NodeJS.ErrnoException) => {
-        reject(err.code === 'ENOENT'
-          ? new Error(`Agent command "${spec.command}" was not found.${spec.installHint ? ` Install it: ${spec.installHint}` : ''}`)
-          : err)
-      })
+    // Rejects when the start fails for a reason the agent does not report itself.
+    const { promise: aborted, reject: abort } = withReject()
+    chat.abortStart = abort
+    const timer = setTimeout(() => {
+      abort(new Error(`${name} did not answer within ${START_TIMEOUT / 1000} seconds. Check that the command is an ACP agent.`))
+    }, START_TIMEOUT)
+
+    child.once('error', (err: NodeJS.ErrnoException) => {
+      abort(err.code === 'ENOENT'
+        ? new Error(`Agent command "${spec.command}" was not found.${spec.installHint ? ` Install it: ${spec.installHint}` : ''}`)
+        : err)
     })
+    // A write to an agent that just went away; its exit is reported below.
+    child.stdin!.on('error', () => {})
 
     child.stderr!.setEncoding('utf8')
     child.stderr!.on('data', (chunk: string) => {
@@ -121,21 +174,36 @@ export function agentChatPlugin(opts: {
     })
 
     child.once('exit', (code, signal) => {
-      const wasCurrent = running?.child === child
-      if (wasCurrent || starting) {
-        running = null
-        busy = false
+      if (chat.child === child)
+        chat.child = null
+      const tail = stderrTail.slice(-5).join('\n')
+      const message = `${name} exited (code ${code ?? signal}).${tail ? `\n${tail}` : ''}`
+      abort(new Error(message))
+      if (chat.running?.child === child) {
+        chat.running = null
+        chat.busy = false
         cancelAllPermissions()
-        if (code !== 0 && signal !== 'SIGTERM') {
-          const tail = stderrTail.slice(-5).join('\n')
-          fail(`${name} exited (code ${code ?? signal}).${tail ? `\n${tail}` : ''}`)
-        }
+        if (code !== 0 && signal !== 'SIGTERM')
+          fail(message)
         setStatus('idle')
       }
     })
 
-    await spawned
+    try {
+      return await Promise.race([connect(child), aborted])
+    }
+    catch (err) {
+      child.kill('SIGTERM')
+      throw err
+    }
+    finally {
+      clearTimeout(timer)
+      if (chat.abortStart === abort)
+        chat.abortStart = null
+    }
+  }
 
+  async function connect(child: ChildProcess): Promise<Running> {
     const app = acp.client({ name: 'slidev-addon-agent-chat' })
       .onNotification(acp.methods.client.session.update, ({ params }) => {
         handleUpdate(params.update)
@@ -167,7 +235,6 @@ export function agentChatPlugin(opts: {
       return { child, conn, sessionId: session.sessionId }
     }
     catch (err) {
-      child.kill('SIGTERM')
       // The caller adds the sign-in hint for auth errors; keep the code so it can tell.
       throw Object.assign(new Error(`${name} did not start a session: ${errorMessage(err)}`), { code: errorCode(err) })
     }
@@ -206,7 +273,7 @@ export function agentChatPlugin(opts: {
   }
 
   function askPermission(params: acp.RequestPermissionRequest): Promise<string | null> {
-    const id = `perm-${nextId++}`
+    const id = `perm-${chat.nextId++}`
     emit({
       type: 'permission',
       id,
@@ -220,44 +287,59 @@ export function agentChatPlugin(opts: {
         // Only an option the agent offered counts; anything else cancels.
         const optionId = typeof answer === 'string' && offered.has(answer) ? answer : null
         clearTimeout(timer)
-        pendingPermissions.delete(id)
+        chat.pendingPermissions.delete(id)
         emit({ type: 'permission_resolved', id, optionId })
         resolve(optionId)
       }
-      pendingPermissions.set(id, finish)
+      chat.pendingPermissions.set(id, finish)
     })
   }
 
   function cancelAllPermissions() {
-    for (const finish of [...pendingPermissions.values()])
+    for (const finish of [...chat.pendingPermissions.values()])
       finish(null)
   }
 
   async function prompt(text: string, context: PromptContext | undefined) {
-    if (disabledReason)
-      return fail(disabledReason)
-    if (busy)
+    if (chat.view.disabledReason)
+      return fail(chat.view.disabledReason)
+    if (chat.busy)
       return fail('The agent is still working. Wait for it or press Stop.')
-    busy = true
+    chat.busy = true
+    const generation = chat.generation
     emit({ type: 'user', text, slide: context?.no })
     try {
-      if (!running) {
-        starting ??= start()
+      if (!chat.running) {
+        const starting = chat.starting = start()
         try {
-          running = await starting
+          const started = await starting
+          if (generation !== chat.generation) {
+            started.child.kill('SIGTERM')
+            return
+          }
+          chat.running = started
         }
         finally {
-          starting = null
+          if (chat.starting === starting)
+            chat.starting = null
         }
       }
       setStatus('busy')
-      const res = await running.conn.agent.request(acp.methods.agent.session.prompt, {
-        sessionId: running.sessionId,
+      const { conn, sessionId } = chat.running
+      const res = await conn.agent.request(acp.methods.agent.session.prompt, {
+        sessionId,
         prompt: [{ type: 'text', text: withContext(text, context) }],
       })
-      emit({ type: 'stop', reason: res.stopReason })
+      if (generation === chat.generation)
+        emit({ type: 'stop', reason: res.stopReason })
     }
     catch (err) {
+      if (generation !== chat.generation)
+        return
+      if (errorMessage(err) === START_CANCELLED) {
+        emit({ type: 'stop', reason: 'cancelled' })
+        return
+      }
       fail(isAuthError(err)
         ? `${errorMessage(err)}\n${spec.signInHint ?? 'Sign in to the agent in a terminal'}, then send the message again.`
         : errorMessage(err))
@@ -266,9 +348,11 @@ export function agentChatPlugin(opts: {
         dropAgent()
     }
     finally {
-      busy = false
-      cancelAllPermissions()
-      setStatus(running ? 'ready' : 'idle')
+      if (generation === chat.generation) {
+        chat.busy = false
+        cancelAllPermissions()
+        setStatus(chat.running ? 'ready' : 'idle')
+      }
     }
   }
 
@@ -290,33 +374,36 @@ export function agentChatPlugin(opts: {
 
   async function stop() {
     cancelAllPermissions()
-    if (running && busy) {
-      await running.conn.agent.notify(acp.methods.agent.session.cancel, { sessionId: running.sessionId })
+    chat.abortStart?.(new Error(START_CANCELLED))
+    if (chat.running && chat.busy) {
+      await chat.running.conn.agent.notify(acp.methods.agent.session.cancel, { sessionId: chat.running.sessionId })
         .catch(() => {})
     }
   }
 
   function dropAgent() {
-    const r = running
-    running = null
+    const r = chat.running
+    chat.running = null
+    chat.abortStart?.(new Error(START_CANCELLED))
     r?.conn.close()
-    r?.child.kill('SIGTERM')
+    chat.child?.kill('SIGTERM')
   }
 
   function reset() {
+    chat.generation++
     cancelAllPermissions()
     dropAgent()
-    busy = false
-    log = []
-    server.ws.send(EVENTS.sync, { events: log })
+    chat.busy = false
+    chat.log = []
+    chat.server?.ws.send(EVENTS.sync, { events: chat.log })
     setStatus('idle')
   }
 
   return {
     name: 'slidev-addon-agent-chat',
     apply: 'serve',
-    configureServer(_server) {
-      server = _server
+    configureServer(server) {
+      let disabledReason: string | null = null
       const host = server.config.server.host
       if (!opts.options.allowRemote && !LOCAL_HOSTS.has(host)) {
         disabledReason = `The agent panel is off because the dev server listens on "${host}". Set agentChat.allowRemote: true to allow it (anyone who can open the page could then run the agent).`
@@ -325,9 +412,18 @@ export function agentChatPlugin(opts: {
       if (showIn !== showInOption)
         server.config.logger.warn(`[agent-chat] Unknown showIn "${String(showInOption)}"; use ${SHOW_IN.join(', ')}. Showing the panel in both views.`)
 
+      // Take over the conversation, from the previous server if Slidev restarted.
+      clearTimeout(chat.graceTimer)
+      chat.server = server
+      chat.view = { disabledReason, showIn }
+      const agent = JSON.stringify(spec)
+      if (disabledReason || (chat.agent && chat.agent !== agent))
+        reset()
+      chat.agent = agent
+
       server.ws.on(EVENTS.hello, (_data, client) => {
-        client.send(EVENTS.sync, { events: log })
-        client.send(EVENTS.status, statusMessage(busy ? 'busy' : status))
+        client.send(EVENTS.sync, { events: chat.log })
+        client.send(EVENTS.status, statusMessage())
       })
       server.ws.on(EVENTS.prompt, (data: { text: string, context?: PromptContext }) => {
         if (typeof data?.text === 'string' && data.text.trim())
@@ -335,21 +431,27 @@ export function agentChatPlugin(opts: {
       })
       server.ws.on(EVENTS.permission, (data: { id?: unknown, optionId?: unknown }) => {
         if (typeof data?.id === 'string')
-          pendingPermissions.get(data.id)?.(data.optionId)
+          chat.pendingPermissions.get(data.id)?.(data.optionId)
       })
       server.ws.on(EVENTS.cancel, () => { stop() })
       server.ws.on(EVENTS.reset, () => reset())
 
       server.httpServer?.once('close', () => {
-        running?.child.kill('SIGTERM')
+        if (chat.server !== server)
+          return
+        chat.server = null
+        chat.graceTimer = setTimeout(dropAgent, RESTART_GRACE)
       })
-      process.once('exit', () => running?.child.kill('SIGTERM'))
     },
   }
 }
 
-function stripNullish<T extends object>(obj: T): Partial<T> {
-  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v != null)) as Partial<T>
+function withReject() {
+  let reject!: (reason: Error) => void
+  const promise = new Promise<never>((_, r) => { reject = r })
+  // It may reject after the race it takes part in is over.
+  promise.catch(() => {})
+  return { promise, reject }
 }
 
 function errorMessage(err: unknown): string {
@@ -365,7 +467,8 @@ function errorCode(err: unknown): unknown {
 }
 
 function isAuthError(err: unknown): boolean {
-  // -32000 is ACP's "authentication required".
+  // -32000 is ACP's "authentication required". The wording is for agents that use
+  // another code; keep it narrow, since a match throws the session away.
   return errorCode(err) === -32000
-    || /\bauth(entication|enticate)?\b/i.test(errorMessage(err))
+    || /\bauthentication (is )?required\b|\bnot (logged|signed) in\b/i.test(errorMessage(err))
 }

@@ -2,7 +2,7 @@
 import type { ChatEvent, ChatStatus, PromptContext, ShowIn, StatusMessage } from './node/protocol'
 import { useNav } from '@slidev/client'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { EVENTS } from './node/protocol'
+import { addToLog, EVENTS } from './node/protocol'
 
 const hot = import.meta.hot
 const { isPlaying, isPresenter, isPrintMode, isEmbedded, currentSlideRoute } = useNav()
@@ -45,21 +45,7 @@ const waitingForPermission = computed(() =>
   events.value.some(e => e.type === 'permission' && !resolved.value.has(e.id)))
 
 function apply(event: ChatEvent) {
-  const list = events.value
-  const last = list.at(-1)
-  if (event.type === 'agent_text' && last?.type === 'agent_text') {
-    last.text += event.text
-  }
-  else if (event.type === 'tool') {
-    const existing = list.find(e => e.type === 'tool' && e.id === event.id)
-    if (existing)
-      Object.assign(existing, Object.fromEntries(Object.entries(event).filter(([, v]) => v != null)))
-    else
-      list.push(event)
-  }
-  else {
-    list.push(event)
-  }
+  addToLog(events.value, event)
   // Show a permission request, but never take focus from the slide for it.
   if (event.type === 'permission')
     open.value = true
@@ -302,16 +288,21 @@ function send() {
   input.value = ''
 }
 
+// While composing (IME), Enter confirms the text and Esc cancels it.
+function isComposing(e: KeyboardEvent) {
+  return e.isComposing || e.keyCode === 229
+}
+
 function onKeydown(e: KeyboardEvent) {
-  // Enter sends; Shift+Enter is a new line; Enter while composing (IME) confirms the text.
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+  // Enter sends; Shift+Enter is a new line.
+  if (e.key === 'Enter' && !e.shiftKey && !isComposing(e)) {
     e.preventDefault()
     send()
   }
 }
 
 function onPanelKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !isComposing(e)) {
     e.preventDefault()
     closePanel()
   }
@@ -323,9 +314,8 @@ function answer(id: string, optionId: string | null) {
 function cancel() {
   hot?.send(EVENTS.cancel, {})
 }
+// Works while the agent is busy too: it is the way out when Stop gets no answer.
 function reset() {
-  if (busy.value)
-    return
   hot?.send(EVENTS.reset, {})
 }
 
@@ -356,17 +346,21 @@ function escapeHtml(text: string) {
 }
 
 function renderInline(escaped: string) {
+  // Set code spans aside, so that ** and links inside them stay as written.
+  const code: string[] = []
   return escaped
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\0/g, '')
+    .replace(/`([^`\n]+)`/g, (_, c: string) => `\0${code.push(c) - 1}\0`)
     .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
     .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/\0(\d+)\0/g, (_, i: string) => `<code>${code[Number(i)]}</code>`)
 }
 
 function renderMarkdown(text: string) {
   const lines = escapeHtml(text.trim()).split('\n')
   const out: string[] = []
   let para: string[] = []
-  let list: { tag: 'ul' | 'ol', items: string[] } | null = null
+  let list: { tag: 'ul' | 'ol', start: number, items: string[] } | null = null
   const flushPara = () => {
     if (para.length)
       out.push(`<p>${para.map(renderInline).join('<br>')}</p>`)
@@ -374,7 +368,7 @@ function renderMarkdown(text: string) {
   }
   const flushList = () => {
     if (list)
-      out.push(`<${list.tag}>${list.items.map(i => `<li>${renderInline(i)}</li>`).join('')}</${list.tag}>`)
+      out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ''}>${list.items.map(i => `<li>${renderInline(i)}</li>`).join('')}</${list.tag}>`)
     list = null
   }
   for (let i = 0; i < lines.length; i++) {
@@ -391,15 +385,16 @@ function renderMarkdown(text: string) {
     }
     const heading = line.match(/^#{1,6}\s+(.*)$/)
     const bullet = line.match(/^\s*[-*+]\s+(.*)$/)
-    const numbered = line.match(/^\s*\d+[.)]\s+(.*)$/)
+    const numbered = line.match(/^\s*(\d+)[.)]\s+(.*)$/)
     const item = bullet ?? numbered
     if (item) {
       flushPara()
       const tag = bullet ? 'ul' : 'ol'
       if (list && list.tag !== tag)
         flushList()
-      list ??= { tag, items: [] }
-      list.items.push(item[1])
+      // Keep the agent's number when a list goes on after a code block or a paragraph.
+      list ??= { tag, start: numbered ? Number(numbered[1]) : 1, items: [] }
+      list.items.push(item.at(-1)!)
     }
     else if (heading) {
       flushPara()
@@ -408,7 +403,10 @@ function renderMarkdown(text: string) {
     }
     else if (!line.trim()) {
       flushPara()
-      flushList()
+      // Blank lines between items do not end the list.
+      const next = lines.slice(i + 1).find(l => l.trim())
+      if (!next || !(list?.tag === 'ol' ? /^\s*\d+[.)]\s/ : /^\s*[-*+]\s/).test(next))
+        flushList()
     }
     else if (list && /^\s{2,}\S/.test(line)) {
       // A wrapped line that belongs to the list item above.
@@ -468,7 +466,7 @@ const statusText = computed(() => {
           <strong>Agent</strong>
           <span class="agent-chat__status">{{ statusText }}</span>
           <span class="agent-chat__spacer" />
-          <button class="agent-chat__icon" title="New conversation" :disabled="busy" @click="reset">
+          <button class="agent-chat__icon" title="New conversation" @click="reset">
             New
           </button>
           <button class="agent-chat__icon" title="Close (Esc)" @click="closePanel">
