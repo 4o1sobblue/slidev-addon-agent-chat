@@ -167,7 +167,7 @@ npm i
 npm run dev
 ```
 
-The tests run on Slidev 53, and also on Slidev 52 if the dependencies of `playground` are installed.
+The tests run on Slidev 53, and also on Slidev 54 if the dependencies of `playground` are installed.
 
 To try it without a real agent, use the mock agent.
 
